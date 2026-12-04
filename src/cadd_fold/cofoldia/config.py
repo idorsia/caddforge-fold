@@ -204,6 +204,13 @@ class DockingPhase(BaseModel):
     compute: PhaseCompute = Field(default_factory=PhaseCompute)
 
 
+    @model_validator(mode="after")
+    def _sdf_poses(self) -> DockingPhase:
+        if self.gnina.output_format != "sdf":
+            raise ValueError("docking.gnina.output_format must be sdf (chemistry-preserving poses are required)")
+        return self
+
+
 class CofoldiaConfig(BaseConfig):
     """Cofold one receptor with a ligand library, cluster, dock with GNINA and cluster again."""
 

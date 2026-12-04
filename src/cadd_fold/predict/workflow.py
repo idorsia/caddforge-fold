@@ -617,7 +617,7 @@ class PredictWorkflow(Workflow):
                 f"Execution incomplete: {len(missing_records)} requested members missing; "
                 f"{len(failed)} of {len(requests)} microstates not covered. Completed microstates are committed"
             )
-        elif not usable_microstates:
+        elif not usable_microstates and self.config.fail_without_usable_pose:
             status = JobStatus.FAILED
             metrics["error"] = "No usable hypothesis; see pose_manifest.csv and per-pose qc.json"
         for row in rows:

@@ -220,3 +220,62 @@ def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkey
     assert provenance["reviewed_inputs"]["msa_manifest"]["path"].endswith("msa_manifest.json")
     # Docking disabled: hypotheses are the cluster #1 representatives.
     assert all(row["source"] == "cofold" for row in _rows(result.paths["hypotheses"]))
+
+
+def test_resumed_prediction_supersedes_stale_downstream_phases(cofoldia_config, monkeypatch):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    monkeypatch.setenv("FAKE_OF3_SKIP_QUERY", "q00002")  # phenol (chunk 0) produces no output
+    config = cofoldia_config()
+    job, failed = _run(config)
+    assert failed.status == JobStatus.FAILED
+    assert [item["microstate_id"] for item in failed.extra["failed_microstates"]] == ["phenol"]
+    monkeypatch.delenv("FAKE_OF3_SKIP_QUERY")
+    resumed = CofoldiaWorkflow(config).run(job)
+    assert resumed.status == JobStatus.COMPLETED, (resumed.metrics, resumed.extra)
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    superseded = {item["name"] for item in state["superseded"]}
+    assert {"cluster1-0000", "gnina-0000", "cluster2-0000"} <= superseded
+    assert "cluster1-0001" not in superseded  # chunk 1 inputs unchanged: reused
+    assert state["phases"]["cluster1-0000"]["run_directory"].endswith("cluster1-0000-g2")
+    hypotheses = {row["microstate_id"] for row in _rows(resumed.paths["hypotheses"])}
+    assert "phenol" in hypotheses
+
+
+def test_settings_are_validated_at_submission(cofoldia_config):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    with pytest.raises(ValueError, match="output_format must be sdf"):
+        cofoldia_config(docking={"gnina": {"output_format": "pdbqt"}})
+    config = cofoldia_config(docking={"gnina": {"score_only": True, "local_only": True}})
+    with pytest.raises(ValueError, match="docking.gnina is invalid"):
+        CofoldiaWorkflow(config).prepare_job()
+
+
+def test_phase_arrays_use_the_phase_compute_profile(cofoldia_config, monkeypatch):
+    from cadd_fold.cofoldia import workflow as module
+
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_submit(parent, tasks, finalizer, **kwargs):
+        captured.update(finalizer=finalizer.config, tasks=[task.config for task in tasks], bulk=kwargs["bulk_options"])
+        raise Stop
+
+    monkeypatch.setattr(module, "submit_task_graph", fake_submit)
+    config = cofoldia_config(
+        backend="slurm", slurm_partition="cpu",
+        prediction={"chunk_size": 1, "qc": {"run_posebusters": False}, "max_concurrent": 4,
+                    "compute": {"slurm_partition": "gpu", "slurm_cpus_per_task": 8, "sbatch_options": ["--gres=gpu:1"]}},
+    )
+    workflow = module.CofoldiaWorkflow(config)
+    job = workflow.prepare_job()
+    with pytest.raises(Stop):
+        module.CofoldiaWorkflow.run.__wrapped__(workflow, job, context=None)
+    # Core submits a phase's array with the finalizer's scheduler profile.
+    assert captured["finalizer"].sbatch_options == ["--gres=gpu:1"]
+    assert captured["finalizer"].slurm_partition == "gpu" and captured["finalizer"].slurm_cpus_per_task == 8
+    assert all(task.sbatch_options == ["--gres=gpu:1"] for task in captured["tasks"])
+    assert captured["bulk"]["max_concurrent"] == 4 and len(captured["tasks"]) == 3

@@ -116,6 +116,13 @@ class PredictConfig(BaseConfig):
             "and fail the job."
         ),
     )
+    fail_without_usable_pose: bool = Field(
+        default=True,
+        description=(
+            "Fail the job when every microstate executed but none has a usable pose. "
+            "Campaign coordinators set false: fatal-QC-only outcomes are scientific results."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate(self) -> PredictConfig:

@@ -86,7 +86,10 @@ HYPOTHESIS_COLUMNS = (
     "source_record_index",
     "receptor_file",
     "complex_file",
+    "atom_map_file",
+    "qc_file",
 )
+PATH_COLUMNS = ("pose_file", "receptor_file", "complex_file", "atom_map_file", "qc_file")
 MICROSTATE_COLUMNS = ("microstate_id", "ligand_id", "chunk", "status", "failure", "hypotheses")
 
 
@@ -135,6 +138,7 @@ class CofoldiaWorkflow(Workflow):
                     raise ValueError(f"MSA file not found: {path}")
         if self.config.msa.on_missing == "fail" and any(c.unpaired_msa_path is None for c in self.config.protein_chains):
             raise ValueError("Chains without unpaired_msa_path need msa.on_missing: search or single_sequence")
+        self._validate_tool_settings()
         job_id = uuid4().hex
         root = self._default_run_directory(job_id)
         if (root / STATE_FILE).exists():
@@ -175,6 +179,40 @@ class CofoldiaWorkflow(Workflow):
         job.save_metadata(root / "metadata.json")
         record_job(job, registry_path=self.config.registry_path)
         return job
+
+    def _validate_tool_settings(self) -> None:
+        """Run the child tools' own validators at submission, not hours later.
+
+        The generated settings blocks copy the tools' fields but not their model
+        validators, so each block is validated once against placeholder inputs.
+        """
+        import tempfile
+
+        from cadd_docking.gnina import GninaConfig
+        from cadd_md.cluster_complexes import ClusterComplexesConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("receptor.pdb", "ligand.sdf", "box.sdf"):
+                (root / name).write_text("placeholder\n", encoding="utf-8")
+            if self.config.docking.enabled:
+                try:
+                    GninaConfig.model_validate(
+                        {**self.config.docking.gnina.model_dump(mode="json"), "receptor_path": root / "receptor.pdb",
+                         "ligand_path": root / "ligand.sdf", "autobox_ligand_path": root / "box.sdf"}
+                    )
+                except Exception as error:
+                    raise ValueError(f"docking.gnina is invalid: {error}") from error
+            for name, phase in (("clustering_pre_docking", self.config.clustering_pre_docking),
+                                ("clustering_post_docking", self.config.clustering_post_docking)):
+                if phase.enabled:
+                    try:
+                        ClusterComplexesConfig.model_validate(
+                            {**phase.settings.model_dump(mode="json"), "pose_manifest_paths": [root / "m.csv"],
+                             "group_by": ["microstate_id"]}
+                        )
+                    except Exception as error:
+                        raise ValueError(f"{name}.settings is invalid: {error}") from error
 
     def _write_chunks(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
         """Chunk by ligand (microstates of one ligand stay together) and retain inputs."""
@@ -292,8 +330,15 @@ class CofoldiaWorkflow(Workflow):
         overrides: dict[str, Any] = {}
         if entry is None:
             probe = ColabFoldSearchConfig.model_validate({**settings, **self.config.phase_runtime(msa.compute)})
-            missing = ColabFoldSearchWorkflow(probe).uncached_alignments()
-            logger.info("MSA cache: %d alignments to search", missing)
+            try:
+                # The coordinator host's own cache (environment_cache_dir is node-local).
+                from caddforge.core.env_cache import default_environment_cache_root
+
+                missing = ColabFoldSearchWorkflow(probe).uncached_alignments(default_environment_cache_root(None))
+            except Exception:
+                logger.warning("MSA cache could not be checked on the coordinator host; searching", exc_info=True)
+                missing = -1
+            logger.info("MSA cache: %s alignments to search", "unknown" if missing < 0 else missing)
             if missing == 0:
                 overrides["backend"] = "local"  # a full cache hit submits no search job
         config = ColabFoldSearchConfig.model_validate({**settings, **self.config.phase_runtime(msa.compute, **overrides)})
@@ -328,6 +373,8 @@ class CofoldiaWorkflow(Workflow):
                     "environment_cache_dir": self.config.environment_cache_dir,
                     "keep_engine_outputs": prediction.keep_engine_outputs,
                     "allow_partial_ensemble": self.config.campaign.allow_partial_ensemble,
+                    # Fatal-QC-only chunks are scientific outcomes, not work to retry.
+                    "fail_without_usable_pose": False,
                     **self.config.phase_runtime(prediction.compute),
                 }
             )
@@ -390,26 +437,38 @@ class CofoldiaWorkflow(Workflow):
         for chunk in chunks:
             if chunk["usable_manifest"] is None:
                 continue
-            config = ClusterComplexesConfig.model_validate(
-                {
-                    **phase.settings.model_dump(mode="json"),
-                    "pose_manifest_paths": inputs(chunk),
-                    "group_by": ["microstate_id"],
-                    "cluster_id_prefix": prefix,
-                    **self.config.phase_runtime(phase.compute),
-                }
-            )
+            manifests = inputs(chunk)
             group = f"{name}-{chunk['index']:04d}"
-            parents[chunk["index"]] = self._phase(group, [ChildSpec("cluster", "md/cluster-complexes", config, {})],
-                                                  collect_children, phase.compute)
+            specs, preparation = [], []
+            try:
+                config = ClusterComplexesConfig.model_validate(
+                    {
+                        **phase.settings.model_dump(mode="json"),
+                        "pose_manifest_paths": manifests,
+                        "group_by": ["microstate_id"],
+                        "cluster_id_prefix": prefix,
+                        **self.config.phase_runtime(phase.compute),
+                    }
+                )
+                specs.append(ChildSpec("cluster", "md/cluster-complexes", config, {}))
+            except Exception as error:  # noqa: BLE001 - reported per chunk, never fatal
+                preparation.append({"key": "cluster", "error": f"{type(error).__name__}: {error}", "metadata": {}})
+            parents[chunk["index"]] = self._phase(group, specs, collect_children, phase.compute,
+                                                  inputs=manifests, preparation_failures=preparation)
         self._wait(list(parents.values()))
         outputs: dict[int, dict[str, str]] = {}
         for index, parent in parents.items():
-            child = (self._phase_record(parent)["children"] or [{}])[0]
+            record = self._phase_record(parent)
+            child = (record["children"] or [{}])[0]
             chunk = next(c for c in chunks if c["index"] == index)
+            entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
             if child.get("status") != JobStatus.COMPLETED.value:
-                for microstate_id in chunk["microstates"]:
-                    failures.setdefault(microstate_id, f"{name}: {child.get('error') or 'clustering failed'}")
+                reason = child.get("error") or next(
+                    (item["error"] for item in entry.get("preparation_failures", [])), "clustering failed"
+                )
+                affected = _failed_cluster_microstates(child.get("paths", {}).get("membership"))
+                for microstate_id in affected if affected else chunk["microstates"]:
+                    failures.setdefault(microstate_id, f"{name}: {reason}")
             outputs[index] = child.get("paths", {})
         return outputs
 
@@ -423,7 +482,7 @@ class CofoldiaWorkflow(Workflow):
         from cadd_docking.gnina import GninaConfig
 
         report_stage("docking", summary="GNINA docking of cluster representatives")
-        parents = {}
+        planned = []
         for chunk in chunks:
             if chunk["usable_manifest"] is None:
                 continue
@@ -431,43 +490,42 @@ class CofoldiaWorkflow(Workflow):
                 manifest = cluster1.get(chunk["index"], {}).get("representatives_manifest")
             else:
                 manifest = chunk["usable_manifest"]
-            if not manifest or not Path(manifest).is_file():
-                continue
-            specs = []
-            for row in _rows(Path(manifest)):
-                pose_path = _resolve(Path(manifest), row["pose_file"])
-                receptor = _resolve(Path(manifest), row["receptor_file"])
-                ligand = self.root / "inputs" / "microstates" / f"{safe_identifier(row['microstate_id'])}.sdf"
-                config = GninaConfig.model_validate(
-                    {
-                        **docking.gnina.model_dump(mode="json"),
-                        "receptor_path": receptor,
-                        "ligand_path": ligand,
-                        "autobox_ligand_path": pose_path,
-                        **self.config.phase_runtime(docking.compute),
-                    }
-                )
-                specs.append(
-                    ChildSpec(
-                        safe_identifier(row["pose_id"]),
-                        "docking/gnina",
-                        config,
+            if manifest and Path(manifest).is_file():
+                planned.append((chunk, Path(manifest)))
+        # Concurrency limits apply per bulk submission: share the phase-wide limit.
+        share = max(1, docking.max_concurrent // max(1, len(planned))) if docking.max_concurrent else None
+        parents = {}
+        for chunk, manifest in planned:
+            specs, preparation = [], []
+            for row in _rows(manifest):
+                metadata = {
+                    "parent_pose_id": row["pose_id"],
+                    "microstate_id": row["microstate_id"],
+                    "ligand_id": row["ligand_id"],
+                    "seed": docking.gnina.seed if docking.gnina.seed is not None else "",
+                    "chunk_ligands_path": chunk["ligands_path"],
+                    "ligand_id_property": self.config.ligand_id_property,
+                }
+                key = safe_identifier(row["pose_id"])
+                try:
+                    config = GninaConfig.model_validate(
                         {
-                            "parent_pose_id": row["pose_id"],
-                            "microstate_id": row["microstate_id"],
-                            "ligand_id": row["ligand_id"],
-                            "seed": docking.gnina.seed if docking.gnina.seed is not None else "",
-                            "chunk_ligands_path": chunk["ligands_path"],
-                            "ligand_id_property": self.config.ligand_id_property,
-                        },
+                            **docking.gnina.model_dump(mode="json"),
+                            "receptor_path": _resolve(manifest, row["receptor_file"]),
+                            "ligand_path": self.root / "inputs" / "microstates" / f"{safe_identifier(row['microstate_id'])}.sdf",
+                            "autobox_ligand_path": _resolve(manifest, row["pose_file"]),
+                            **self.config.phase_runtime(docking.compute),
+                        }
                     )
-                )
-            if specs:
-                parents[chunk["index"]] = self._phase(
-                    f"gnina-{chunk['index']:04d}", specs, collect_docking, docking.compute,
-                    max_concurrent=docking.max_concurrent,
-                    options={"run_posebusters": docking.run_posebusters},
-                )
+                except Exception as error:  # noqa: BLE001 - isolate one representative, as Inducia does
+                    preparation.append({"key": key, "error": f"{type(error).__name__}: {error}", "metadata": metadata})
+                    continue
+                specs.append(ChildSpec(key, "docking/gnina", config, metadata))
+            parents[chunk["index"]] = self._phase(
+                f"gnina-{chunk['index']:04d}", specs, collect_docking, docking.compute,
+                inputs=[manifest], max_concurrent=share, preparation_failures=preparation,
+                options={"run_posebusters": docking.run_posebusters},
+            )
         self._wait(list(parents.values()))
         outputs: dict[int, str] = {}
         for index, parent in parents.items():
@@ -496,26 +554,43 @@ class CofoldiaWorkflow(Workflow):
         collect: Callable[..., Result],
         compute: Any,
         *,
+        inputs: list[str | Path] = (),
         max_concurrent: int | None = None,
         options: dict[str, Any] | None = None,
         overrides: dict[str, Any] | None = None,
+        preparation_failures: list[dict[str, Any]] = (),
     ) -> Job:
-        """Create (or reload) one phase graph, persist it, then submit it."""
+        """Create (or reload) one phase graph, persist it, then submit it.
+
+        The collector config carries the phase's full compute profile, because core
+        submits a phase's child array with the finalizer's scheduler profile. A phase
+        whose recorded inputs changed (for example after a resumed prediction chunk)
+        is superseded by a new generation instead of being reused.
+        """
         assert self.root is not None
+        fingerprint = _fingerprint(inputs)
         entry = self.state["phases"].get(name)
+        if entry is not None and entry.get("inputs_fingerprint", fingerprint) != fingerprint:
+            logger.info("Inputs of phase %s changed since it was planned; creating a new generation", name)
+            self.state.setdefault("superseded", []).append({"name": name, **entry})
+            del self.state["phases"][name]
+            atomic_write_json(self.root / STATE_FILE, self.state)
+            entry = None
+        generation = sum(1 for item in self.state.get("superseded", []) if item["name"] == name)
+        directory_name = name if generation == 0 else f"{name}-g{generation + 1}"
         collector_config = BaseConfig.model_validate(
-            self.config.phase_runtime(compute, sbatch_options=[], slurm_cpus_per_task=1,
-                                      run_directory=self.root / "phases" / name,
+            self.config.phase_runtime(compute, run_directory=self.root / "phases" / directory_name,
                                       job_name=f"{self.config.job_name or 'cofoldia'}-{name}",
                                       **(overrides or {}))
         )
         if entry is not None:
-            # Children and collector share the backend recorded when the phase was planned.
+            # Children and collector keep the backend recorded when the phase was planned.
             collector_config.backend = Job.from_metadata_dict(
                 json.loads((Path(entry["run_directory"]) / "metadata.json").read_text())
             ).backend
-        if entry is None:
-            entry = self._create_phase(name, specs, collector_config, options or {})
+        if entry is None or not entry.get("planned", True):
+            entry = self._create_phase(name, directory_name, specs, collector_config, options or {},
+                                       fingerprint, list(preparation_failures), entry)
         parent = Job.from_metadata_dict(json.loads((Path(entry["run_directory"]) / "metadata.json").read_text()))
         children, tasks = [], []
         for item in entry["children"]:
@@ -532,34 +607,52 @@ class CofoldiaWorkflow(Workflow):
         submit_task_graph(parent, tasks, finalizer, bulk_options=bulk)
         return parent
 
-    def _create_phase(self, name: str, specs: list[ChildSpec], collector_config: BaseConfig,
-                      options: dict[str, Any]) -> dict[str, Any]:
+    def _create_phase(
+        self,
+        name: str,
+        directory_name: str,
+        specs: list[ChildSpec],
+        collector_config: BaseConfig,
+        options: dict[str, Any],
+        fingerprint: str,
+        preparation_failures: list[dict[str, Any]],
+        entry: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Register the phase parent, then each child, persisting after every step."""
         assert self.root is not None
-        directory = self.root / "phases" / name
-        directory.mkdir(parents=True, exist_ok=True)
-        parent = Job(
-            id=uuid4().hex,
-            tool_name=self.tool_name,
-            backend=collector_config.backend,
-            run_directory=directory,
-            metadata={
-                "section": self.section,
-                "job_name": collector_config.job_name,
-                "cofoldia_phase": name,
-                "cofoldia_options": options,
-                "parent_job_id": self.job.id,
-            },
-        )
-        persist_config(collector_config, directory)
-        parent.save_metadata(directory / "metadata.json")
-        record_job(parent, registry_path=self.config.registry_path)
-        self.job.metadata.setdefault("child_job_ids", []).append(parent.id)
-        self.job.metadata.setdefault("child_run_directories", {})[parent.id] = str(directory)
-        self.job.save_metadata(self.root / "metadata.json")
-        record_job(self.job, registry_path=self.config.registry_path)
-        entry: dict[str, Any] = {"run_directory": str(directory), "job_id": parent.id, "children": [],
-                                 "preparation_failures": []}
+        if entry is None:
+            directory = self.root / "phases" / directory_name
+            directory.mkdir(parents=True, exist_ok=True)
+            parent = Job(
+                id=uuid4().hex,
+                tool_name=self.tool_name,
+                backend=collector_config.backend,
+                run_directory=directory,
+                metadata={
+                    "section": self.section,
+                    "job_name": collector_config.job_name,
+                    "cofoldia_phase": name,
+                    "cofoldia_options": options,
+                    "parent_job_id": self.job.id,
+                },
+            )
+            persist_config(collector_config, directory)
+            parent.save_metadata(directory / "metadata.json")
+            record_job(parent, registry_path=self.config.registry_path)
+            self.job.metadata.setdefault("child_job_ids", []).append(parent.id)
+            self.job.metadata.setdefault("child_run_directories", {})[parent.id] = str(directory)
+            self.job.save_metadata(self.root / "metadata.json")
+            record_job(self.job, registry_path=self.config.registry_path)
+            entry = {"run_directory": str(directory), "job_id": parent.id, "children": [],
+                     "preparation_failures": preparation_failures, "inputs_fingerprint": fingerprint,
+                     "planned": False}
+            self.state["phases"][name] = entry
+            atomic_write_json(self.root / STATE_FILE, self.state)
+        directory = Path(entry["run_directory"])
+        done = {item["key"] for item in entry["children"]} | {item["key"] for item in entry["preparation_failures"]}
         for spec in specs:
+            if spec.key in done:
+                continue
             spec.config.run_directory = directory / spec.key
             tool = _tool(spec.tool)
             try:
@@ -569,22 +662,23 @@ class CofoldiaWorkflow(Workflow):
                 entry["preparation_failures"].append(
                     {"key": spec.key, "error": f"{type(error).__name__}: {error}", "metadata": spec.metadata}
                 )
-                continue
-            child.metadata["cofoldia"] = {**spec.metadata, "key": spec.key, "phase": name}
-            child.save_metadata(Path(child.run_directory) / "metadata.json")
-            record_job(child, registry_path=self.config.registry_path)
-            entry["children"].append(
-                {
-                    "key": spec.key,
-                    "tool": spec.tool,
-                    "job_id": child.id,
-                    "run_directory": str(child.run_directory),
-                    "config": spec.config.model_dump(mode="json"),
-                    "metadata": spec.metadata,
-                }
-            )
-        # Persisted before submission: resume reuses these identities and configs.
-        self.state["phases"][name] = entry
+            else:
+                child.metadata["cofoldia"] = {**spec.metadata, "key": spec.key, "phase": name}
+                child.save_metadata(Path(child.run_directory) / "metadata.json")
+                record_job(child, registry_path=self.config.registry_path)
+                entry["children"].append(
+                    {
+                        "key": spec.key,
+                        "tool": spec.tool,
+                        "job_id": child.id,
+                        "run_directory": str(child.run_directory),
+                        "config": spec.config.model_dump(mode="json"),
+                        "metadata": spec.metadata,
+                    }
+                )
+            # Persisted before submission: resume reuses these identities and configs.
+            atomic_write_json(self.root / STATE_FILE, self.state)
+        entry["planned"] = True
         atomic_write_json(self.root / STATE_FILE, self.state)
         return entry
 
@@ -663,7 +757,7 @@ class CofoldiaWorkflow(Workflow):
                     record["cluster_support"] = row.get("cluster_support", "")
                 lineage = row.get("parent_id") or row["pose_id"]
                 record["cluster_pre_docking_id"] = c1_of.get(row["pose_id"]) or c1_of.get(lineage, "")
-                for column in ("pose_file", "receptor_file", "complex_file"):
+                for column in PATH_COLUMNS:
                     value = row.get(column, "")
                     record[column] = os.path.relpath(_resolve(Path(source), value), output) if value else ""
                 record["source_record_index"] = row.get("source_record_index", "")
@@ -683,7 +777,7 @@ class CofoldiaWorkflow(Workflow):
         _write_csv(output / "hypotheses.csv", HYPOTHESIS_COLUMNS, hypotheses)
         _write_csv(output / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
         referenced = {
-            value for row in hypotheses for column in ("pose_file", "receptor_file", "complex_file")
+            value for row in hypotheses for column in PATH_COLUMNS
             if (value := row[column])
         }
         atomic_write_json(
@@ -745,6 +839,25 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
         action = "reuse completed phase" if result and result.status == JobStatus.COMPLETED else "resubmit incomplete children"
         tasks.append(ResumeTask(parent.id, name, action, evidence=evidence))
     return tasks
+
+
+def _fingerprint(paths: Any) -> str:
+    """Identity of a phase's input files (path and content)."""
+    import hashlib
+
+    entries = sorted((str(Path(p).resolve()), file_sha256(Path(p)) if Path(p).is_file() else "missing") for p in paths)
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
+
+
+def _failed_cluster_microstates(membership: str | None) -> set[str] | None:
+    """Microstates whose rows a clustering job could not process (None: unknown)."""
+    if not membership or not Path(membership).is_file():
+        return None
+    return {
+        row["microstate_id"]
+        for row in _rows(Path(membership))
+        if row.get("exclusion_kind") in {"group_failed", "unprocessable"} and row.get("microstate_id")
+    }
 
 
 def _terminated(record: str) -> str:
