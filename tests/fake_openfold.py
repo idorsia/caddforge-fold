@@ -9,6 +9,7 @@ SMILES placed away from the protein. Environment variables inject failures:
 - FAKE_OF3_MIRROR_QUERY: queries whose ligand coordinates are mirrored.
 - FAKE_OF3_EXIT_CODE: process exit code after writing outputs.
 - FAKE_OF3_SAMPLES_WRITTEN: write only this many samples per seed.
+- FAKE_OF3_LIGAND_CENTER: "x,y,z" of the ligand centroid (default 20,-12,0).
 """
 
 from __future__ import annotations
@@ -65,7 +66,8 @@ def _structure(query: dict, query_id: str, seed: int, sample: int) -> gemmi.Stru
     AllChem.EmbedMolecule(molecule, randomSeed=seed * 100 + sample)
     molecule = Chem.RemoveHs(molecule)
     xyz = molecule.GetConformer().GetPositions()
-    xyz = xyz - xyz.mean(axis=0) + np.array([20.0, -12.0, 0.0])
+    center = [float(v) for v in os.environ.get("FAKE_OF3_LIGAND_CENTER", "20,-12,0").split(",")]
+    xyz = xyz - xyz.mean(axis=0) + np.array(center)
     if query_id in _set("FAKE_OF3_SCRAMBLE_QUERY"):
         xyz = xyz + np.random.default_rng(0).normal(scale=4.0, size=xyz.shape)
     if query_id in _set("FAKE_OF3_MIRROR_QUERY"):

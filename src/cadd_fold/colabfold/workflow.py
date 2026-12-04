@@ -142,6 +142,26 @@ class ColabFoldSearchWorkflow(Workflow):
                 seen.setdefault(chain.sequence, None)
         return list(seen)
 
+    def uncached_alignments(self, cache_root: Path | None = None) -> int:
+        """Number of alignments the cache lacks (no search runs).
+
+        Acquires the verified environment pack to compute the producer identity, so
+        a caller (for example the Cofoldia coordinator) can decide that a fully
+        cached request needs no search job.
+        """
+        if self.config.msa_cache_dir is None:
+            return len(self._unique_sequences()) + sum(1 for q in self.config.queries if q.heteromer)
+        reviewed = self.preflight()
+        databases = reviewed.get("databases", {})
+        root = cache_root or self.config.environment_cache_dir or default_environment_cache_root(None)
+        with packed_environment(
+            self.config.colabfold_env_pack_path, root, expected_sha256=reviewed["colabfold_env_pack_sha256"]
+        ) as environment:
+            producer = self._producer(environment, reviewed["colabfold_env_pack_sha256"])
+        cache = MSACache(self.config.msa_cache_dir)
+        targets = self._targets(self._identity(databases, producer))
+        return sum(1 for target in targets if cache.lookup(target.kind, target.key) is None)
+
     # ------------------------------------------------------------------ execution
     @reported_workflow(LOGGER_NAME)
     def run(self, job: Job, context: RuntimeContext | None = None) -> Result:

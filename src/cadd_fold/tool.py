@@ -3,10 +3,42 @@
 from __future__ import annotations
 
 from caddforge.core import ArtifactKind, InputPort, OutputPort, ToolPlugin
+from caddforge.core.job_resume import ToolResumeSpec
 
+from .cofoldia import CofoldiaConfig, CofoldiaWorkflow, resume_inspect
 from .colabfold import ColabFoldSearchConfig, ColabFoldSearchWorkflow
 from .databases import DatabasesConfig, DatabasesWorkflow
 from .predict import PredictConfig, PredictWorkflow
+
+
+def _cofoldia_resume_inspect(job, config):
+    return resume_inspect(job, config)
+
+
+class CofoldiaTool(ToolPlugin):
+    """Cofold one receptor with a ligand library, cluster, dock with GNINA and cluster again."""
+
+    section = "fold"
+    name = "cofoldia"
+    config_cls = CofoldiaConfig
+    workflow_cls = CofoldiaWorkflow
+    input_ports = (
+        InputPort(
+            "ligands",
+            ArtifactKind.MOLECULE_COLLECTION,
+            "ligands_path",
+            description="Prepared ligand SDF; each record is one authoritative microstate.",
+        ),
+    )
+    output_ports = (
+        OutputPort("hypotheses", ArtifactKind.POSE_MANIFEST, "hypotheses",
+                   description="Final hypotheses (cluster #2 representatives) with lineage and QC."),
+        OutputPort("microstates", ArtifactKind.TABULAR_SCORES, "microstates"),
+        OutputPort("complexes", ArtifactKind.PROTEIN_STRUCTURE, "hypotheses", path_collection_column="receptor_file"),
+        OutputPort("ligands", ArtifactKind.POSE_COLLECTION, "hypotheses", path_collection_column="pose_file"),
+        OutputPort("result_record", ArtifactKind.FILE, "result_record"),
+    )
+    resume_spec = ToolResumeSpec(_cofoldia_resume_inspect, lambda job, config: config, coordinator_only=True)
 
 
 class ColabFoldSearchTool(ToolPlugin):

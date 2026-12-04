@@ -13,8 +13,12 @@ Status: development pilot. Tools:
 - `fold/predict`: one cofolding engine (OpenFold3 0.5.1 with OpenBind-0
   parameters) for one receptor and every microstate of a prepared ligand library;
   takes MSAs from explicit paths or an `msa_manifest_path`.
+- `fold/cofoldia`: campaign workflow (MSA → prediction chunks → cluster #1 →
+  GNINA → cluster #2) as a local registry coordinator over registered child jobs;
+  docked poses are mapped onto the authoritative chemistry and QC'd like cofolded
+  poses.
 
-Clustering, docking and minimization stages follow in later milestones; see
+Minimization of the hypotheses follows in a later milestone; see
 `COFOLDIA_ARCHITECTURE_PLAN.md` in the CADDForge workspace and the Fold guide in
 `caddforge-docs` (`docs/plugins/fold.md`) for configuration and outputs.
 

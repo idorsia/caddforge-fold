@@ -1,0 +1,222 @@
+"""fold/cofoldia end to end on the local backend: predict -> cluster -> GNINA -> cluster.
+
+Uses the fake OpenFold3 pack, a fake GNINA executable and the real
+md/cluster-complexes. Geometry is synthetic; the tests exercise orchestration,
+lineage, chemistry normalization of docked poses, coverage and resume.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+from caddforge.core.job import JobStatus
+from conftest import HERE, SEQUENCE
+
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+
+
+def _rows(path: Path) -> list[dict[str, str]]:
+    with Path(path).open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+@pytest.fixture
+def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
+    from cadd_fold.cofoldia import CofoldiaConfig
+
+    monkeypatch.setenv("FAKE_OF3_LIGAND_CENTER", "20,-4,0")  # next to the fake backbone
+    monkeypatch.setenv("FAKE_GNINA_LOG", str(tmp_path / "gnina_calls.jsonl"))
+    gnina = tmp_path / "bin" / "gnina"
+    gnina.parent.mkdir()
+    gnina.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE / "fake_gnina.py"}" "$@"\n')
+    gnina.chmod(0o755)
+    root = predict_inputs["root"]
+
+    def make(**overrides):
+        values = {
+            "protein_chains": [{"chain_ids": ["A"], "sequence": SEQUENCE, "unpaired_msa_path": predict_inputs["msa"]}],
+            "ligands_path": predict_inputs["ligands"],
+            "pocket_residues": ["A:5"],
+            "engines": [
+                {"engine": "openfold3", "env_pack_path": predict_inputs["pack"],
+                 "checkpoint_path": predict_inputs["checkpoint"], "seeds": [3], "diffusion_samples": 2}
+            ],
+            "environment_cache_dir": root / "env-cache",
+            "run_directory": root / "campaign",
+            "registry_path": root / "registry.sqlite",
+            "msa": {"on_missing": "fail"},
+            "prediction": {"chunk_size": 2, "qc": {"run_posebusters": False}},
+            "docking": {"gnina": {"gnina_executable": str(gnina), "num_modes": 2}, "run_posebusters": False},
+            "orchestration": {"poll_interval_seconds": 0.1},
+        }
+        values.update(overrides)
+        return CofoldiaConfig.model_validate(values)
+
+    return make
+
+
+def _run(config):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    workflow = CofoldiaWorkflow(config)
+    job = workflow.prepare_job()
+    return job, workflow.run(job)
+
+
+def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
+    from cadd_docking.gnina import GninaConfig
+    from caddforge import plugins
+    from caddforge.cli.main import app
+    from typer.testing import CliRunner
+
+    from cadd_fold.cofoldia import CofoldiaConfig, GninaSettings
+
+    monkeypatch.setattr(plugins, "_iter_tool_entry_points", list)
+    monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "cadd_fold.tool:CofoldiaTool")
+    shown = CliRunner().invoke(app, ["show-config", "fold", "cofoldia"])
+    assert shown.exit_code == 0, shown.output
+    payload = yaml.safe_load(shown.output)
+    assert set(payload) == set(CofoldiaConfig.model_fields)
+    assert set(payload["docking"]["gnina"]) == set(GninaSettings.model_fields)
+    # Generated from GninaConfig: everything except BaseConfig and the bound inputs/box.
+    assert "exhaustiveness" in payload["docking"]["gnina"] and "receptor_path" not in payload["docking"]["gnina"]
+    assert set(GninaSettings.model_fields) < set(GninaConfig.model_fields)
+    assert payload["msa"]["server_url"] is None
+    assert "/mnt/" not in shown.output and "/scratch/" not in shown.output
+    CofoldiaConfig.model_validate(payload)
+
+
+def test_compute_validation_and_inheritance(cofoldia_config):
+    with pytest.raises(ValueError, match="must request a GPU"):
+        cofoldia_config(backend="slurm")
+    with pytest.raises(ValueError, match="configured for CPU"):
+        cofoldia_config(docking={"compute": {"sbatch_options": ["--gres=gpu:1"]}})
+    config = cofoldia_config(
+        backend="slurm", slurm_partition="cpu", slurm_time="01:00:00", sbatch_options=["--qos=low"],
+        prediction={"compute": {"slurm_partition": "gpu", "sbatch_options": ["--gres=gpu:1"]}},
+    )
+    runtime = config.phase_runtime(config.prediction.compute)
+    assert runtime["slurm_partition"] == "gpu" and runtime["slurm_time"] == "01:00:00"
+    assert runtime["sbatch_options"] == ["--gres=gpu:1"]  # never inherited
+    assert config.phase_runtime(config.docking.compute)["sbatch_options"] == []
+
+
+def test_end_to_end_predict_cluster_dock_cluster(cofoldia_config, tmp_path):
+    config = cofoldia_config()
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    assert result.metrics["microstates_total"] == 3 and result.metrics["coverage"] == 1.0
+    assert result.metrics["hypotheses_docked"] > 0 and result.metrics["hypotheses_cofolded"] > 0
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    # Three microstates in chunks of two ligands -> two chunks; per-chunk downstream phases.
+    assert [len(chunk["microstates"]) for chunk in state["chunks"]] == [2, 1]
+    assert {"predict", "cluster1-0000", "gnina-0000", "cluster2-0000", "cluster2-0001"} <= set(state["phases"])
+    hypotheses = _rows(result.paths["hypotheses"])
+    out = Path(result.paths["hypotheses"]).parent
+    for row in hypotheses:
+        assert row["cluster_post_docking_id"].startswith("c2_")
+        assert row["cluster_pre_docking_id"].startswith("c1_")
+        for column in ("pose_file", "receptor_file"):
+            assert (out / row[column]).is_file()
+        assert row["source_record_index"] == "1"
+    docked = [row for row in hypotheses if row["source"] == "gnina"]
+    assert docked and all(row["parent_id"] and row["CNNscore"] for row in docked)
+    checksums = json.loads((out / "manifest_checksums.json").read_text())["files"]
+    assert {row["pose_file"] for row in hypotheses} <= set(checksums)
+    # Docked poses carry the authoritative chemistry (same graph as cofolded poses).
+    from rdkit import Chem
+
+    for row in docked:
+        molecule = next(iter(Chem.SDMolSupplier(str(out / row["pose_file"]), removeHs=False)))
+        assert molecule.GetProp("microstate_id") == row["microstate_id"]
+    microstates = _rows(result.paths["microstates"])
+    assert {row["status"] for row in microstates} == {"completed"}
+    calls = [json.loads(line) for line in (tmp_path / "gnina_calls.jsonl").read_text().splitlines()]
+    assert all("--no_gpu" in call and "--autobox_ligand" in call for call in calls if "-l" in call)
+    # Phase graphs are declared children of the coordinator.
+    coordinator = json.loads((job.run_directory / "metadata.json").read_text())
+    assert len(coordinator["metadata"]["child_job_ids"]) == len(state["phases"])
+
+
+def test_failed_docking_reduces_coverage_and_resume_reuses_completed_work(cofoldia_config, monkeypatch, tmp_path):
+    from cadd_fold.cofoldia import CofoldiaWorkflow, resume_inspect
+
+    monkeypatch.setenv("FAKE_GNINA_FAIL", "1")
+    config = cofoldia_config()
+    job, failed = _run(config)
+    assert failed.status == JobStatus.FAILED
+    assert failed.metrics["coverage"] < 1.0
+    assert all(item["reason"].startswith("docking") for item in failed.extra["failed_microstates"])
+    assert Path(failed.paths["hypotheses"]).is_file()  # completed work is committed
+    actions = {task.label: task.action for task in resume_inspect(job, config)}
+    assert actions["predict"] == "reuse completed phase"
+    assert actions["gnina-0000"] == "resubmit incomplete children"
+    predict_dirs = sorted(job.run_directory.glob("phases/predict/chunk_*/results/predict/usable_pose_manifest.csv"))
+    stamps = [path.stat().st_mtime_ns for path in predict_dirs]
+
+    monkeypatch.delenv("FAKE_GNINA_FAIL")
+    resumed = CofoldiaWorkflow(config).run(job)
+    assert resumed.status == JobStatus.COMPLETED, (resumed.metrics, resumed.extra)
+    assert resumed.metrics["coverage"] == 1.0
+    assert [path.stat().st_mtime_ns for path in predict_dirs] == stamps  # predictions were reused
+
+
+def test_fatal_only_microstate_is_a_scientific_outcome(cofoldia_config, monkeypatch):
+    monkeypatch.setenv("FAKE_OF3_SCRAMBLE_QUERY", "q00001")  # phenol (chunk 0, first query) scrambled
+    config = cofoldia_config()
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    statuses = {row["microstate_id"]: row["status"] for row in _rows(result.paths["microstates"])}
+    assert "no_valid_pose" in statuses.values()
+    assert result.metrics["coverage"] == 1.0
+
+
+def test_preparation_rejects_missing_msas(cofoldia_config):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    config = cofoldia_config(protein_chains=[{"chain_ids": ["A"], "sequence": SEQUENCE}])
+    with pytest.raises(ValueError, match="on_missing"):
+        CofoldiaWorkflow(config).prepare_job()
+
+
+def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkeypatch):
+    from conftest import build_tool_pack
+    from test_colabfold_search import install_fake_database
+
+    from cadd_fold.colabfold import ColabFoldSearchConfig, ColabFoldSearchWorkflow
+
+    monkeypatch.setenv("FAKE_COLABFOLD_LOG", str(tmp_path / "colabfold_calls.jsonl"))
+    databases = tmp_path / "databases"
+    install_fake_database(databases, "uniref30", "t1", "uniref30_t1_db")
+    install_fake_database(databases, "colabfold_envdb", "t1", "colabfold_envdb_t1")
+    pack = build_tool_pack(tmp_path, name="colabfold_pack.tar.gz")
+    msa = {"on_missing": "search", "databases_dir": databases, "colabfold_env_pack_path": pack,
+           "msa_cache_dir": tmp_path / "msa-cache"}
+    # Warm the cache with a standalone search of the same receptor.
+    warm = ColabFoldSearchConfig.model_validate({
+        "queries": [{"name": "warm", "chains": [{"chain_ids": ["A"], "sequence": SEQUENCE}]}],
+        "databases_dir": databases, "colabfold_env_pack_path": pack, "msa_cache_dir": tmp_path / "msa-cache",
+        "environment_cache_dir": tmp_path / "env-cache", "run_directory": tmp_path / "warm",
+        "registry_path": tmp_path / "registry.sqlite",
+    })
+    workflow = ColabFoldSearchWorkflow(warm)
+    assert workflow.run(workflow.prepare_job()).status == JobStatus.COMPLETED
+    searches = (tmp_path / "colabfold_calls.jsonl").read_text().splitlines()
+    assert ColabFoldSearchWorkflow(warm).uncached_alignments(tmp_path / "env-cache") == 0
+
+    config = cofoldia_config(protein_chains=[{"chain_ids": ["A"], "sequence": SEQUENCE}], msa=msa,
+                             docking={"enabled": False}, clustering_post_docking={"enabled": False})
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    assert (tmp_path / "colabfold_calls.jsonl").read_text().splitlines() == searches  # no new search
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert state["phases"]["msa"]["children"][0]["config"]["backend"] == "local"
+    provenance = json.loads(next(job.run_directory.glob("phases/predict/chunk_0000/results/predict/provenance.json")).read_text())
+    assert provenance["reviewed_inputs"]["msa_manifest"]["path"].endswith("msa_manifest.json")
+    # Docking disabled: hypotheses are the cluster #1 representatives.
+    assert all(row["source"] == "cofold" for row in _rows(result.paths["hypotheses"]))

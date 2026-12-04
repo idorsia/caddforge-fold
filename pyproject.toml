@@ -12,9 +12,12 @@ requires-python = ">=3.10"
 # caddforge.core.env_cache (with reviewed-digest enforcement) and the CIFS-safe
 # pack-env first ship in the next core release, planned as 0.26.0 (not yet
 # tagged or published); workspace development uses an editable core checkout.
+# fold/cofoldia uses md/cluster-complexes, first shipping in the next caddforge-md
+# release (planned 0.16.0, not yet tagged or published), and docking/gnina.
 dependencies = [
   "caddforge-core>=0.26.0",
-  "caddforge-md>=0.15.0",
+  "caddforge-docking>=0.8.0",
+  "caddforge-md>=0.16.0",
   "gemmi==0.7.5",
   "numpy>=1.26",
   "posebusters==0.6.5",
@@ -32,6 +35,7 @@ license = { text = "MIT" }
 test = ["pytest>=7.0"]
 
 [project.entry-points."caddforge.tools"]
+fold-cofoldia = "cadd_fold.tool:CofoldiaTool"
 fold-colabfold-search = "cadd_fold.tool:ColabFoldSearchTool"
 fold-databases = "cadd_fold.tool:DatabasesTool"
 fold-predict = "cadd_fold.tool:PredictTool"
