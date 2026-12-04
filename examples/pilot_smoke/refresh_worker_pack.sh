@@ -27,4 +27,4 @@ SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0.dev0+fold.pilot" \
   "$wheels"/caddforge_core-*.whl "$wheels"/caddforge_md-*.whl "$wheels"/caddforge_fold-*.whl
 "$prefix/bin/python" -c "import cadd_fold.cofoldia.collectors, cadd_md.cluster_complexes, cadd_docking.gnina; print('imports ok')"
 "$prefix/bin/python" -m pip freeze > "$work/worker-dev.lock.txt"
-micromamba run -n caddforge caddforge pack-env --prefix "$prefix" --output "$archive"
+micromamba run -n caddforge caddforge pack-env --prefix "$prefix" --output "$archive" --threads "${PACK_THREADS:-8}"

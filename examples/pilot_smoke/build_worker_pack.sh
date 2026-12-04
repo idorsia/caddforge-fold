@@ -45,4 +45,4 @@ micromamba run -p "$prefix" python -c \
 micromamba run -p "$prefix" caddforge list-tools > "$work/worker-tools.txt"
 grep -q predict "$work/worker-tools.txt" && grep -q cluster-complexes "$work/worker-tools.txt" && grep -q gnina "$work/worker-tools.txt"
 micromamba run -p "$prefix" python -m pip freeze > "$work/worker-dev.lock.txt"
-micromamba run -n caddforge caddforge pack-env --prefix "$prefix" --output "$archive"
+micromamba run -n caddforge caddforge pack-env --prefix "$prefix" --output "$archive" --threads "${PACK_THREADS:-8}"
