@@ -1,0 +1,707 @@
+"""``fold/predict``: cofold one receptor with every microstate of a ligand library."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from caddforge.core.artifact_sync import publish_closed_tree
+from caddforge.core.env_cache import (
+    PackedEnvironment,
+    default_environment_cache_root,
+    pack_digest,
+    packed_environment,
+)
+from caddforge.core.execution import default_run_directory, persist_config
+from caddforge.core.filesystem import atomic_write_json, copy_verified, file_sha256
+from caddforge.core.job import Job, JobStatus
+from caddforge.core.job_registry import record_job
+from caddforge.core.processes import run_streaming
+from caddforge.core.reporting import (
+    current_reporter,
+    report_advance,
+    report_stage,
+    reported_workflow,
+)
+from caddforge.core.result import Result
+from caddforge.core.runtime_context import RuntimeContext
+from caddforge.core.workflow import Workflow
+
+from ..chemistry import Microstate, load_microstates, map_prediction
+from ..engines import (
+    ChainInput,
+    ComplexRequest,
+    EngineError,
+    OpenFold3Engine,
+    RawPrediction,
+)
+from ..engines.openfold3 import OpenFold3Settings
+from ..manifest import (
+    COMMIT_ORDER,
+    MICROSTATE_COLUMNS,
+    is_usable,
+    referenced_files,
+    write_csv,
+    write_pose_manifests,
+)
+from ..msa import assign_from_manifest, validate_msa
+from ..qc import QCOutcome, classify
+from ..runtime import InputChangedError, pack_environment, stage_verified_file
+from ..structures import StructureParseError, read_complex, write_receptor_pdb
+from .config import PredictConfig
+
+LOGGER_NAME = "cadd_fold.predict"
+logger = logging.getLogger(LOGGER_NAME)
+MAX_REPORTED_MISSING = 1000
+PUBLICATION_ATTEMPTS = 2
+
+
+@dataclass
+class _EngineRun:
+    engine: OpenFold3Engine
+    version: str
+    environment: dict[str, str]
+    returncode: int
+    predictions: list[RawPrediction]
+    expected: set[tuple[str, int, int]] = field(default_factory=set)
+
+
+class PredictWorkflow(Workflow):
+    """Predict all microstates with each configured engine (one model load per engine)."""
+
+    section = "fold"
+    tool_name = "predict"
+
+    def __init__(self, config: PredictConfig, **_compat: Any):
+        self.config = config
+
+    def _default_run_directory(self, job_id: str) -> Path:
+        return Path(self.config.run_directory or default_run_directory("runs", job_id)).resolve()
+
+    # ------------------------------------------------------------------ preflight
+    def preflight(self) -> tuple[list[Microstate], dict[str, Any]]:
+        """Validate every input and record the reviewed digests.
+
+        Returns:
+            tuple: Authoritative microstates and the reviewed-input record that
+            workers enforce (ligand library, MSAs, engine packs, checkpoints).
+
+        Raises:
+            ValueError: With an actionable message for the first problem found.
+        """
+        microstates = load_microstates(self.config.ligands_path, id_property=self.config.ligand_id_property)
+        msa_manifest: dict[str, Any] | None = None
+        if self.config.msa_manifest_path is not None:
+            digest, assignments = assign_from_manifest(self.config.protein_chains, self.config.msa_manifest_path)
+            msa_manifest = {"path": str(self.config.msa_manifest_path), "sha256": digest, "assignments": assignments}
+        msas: dict[str, str] = {}
+        for chain in self.config.protein_chains:
+            if chain.unpaired_msa_path is None:
+                if self.config.msa.on_missing == "fail":
+                    raise ValueError(
+                        f"Chain {','.join(chain.chain_ids)} has no unpaired_msa_path; provide one "
+                        "or set msa.on_missing: single_sequence"
+                    )
+            else:
+                msas[str(chain.unpaired_msa_path)] = validate_msa(chain.unpaired_msa_path, chain.sequence)
+            if chain.paired_msa_path is not None:
+                msas[str(chain.paired_msa_path)] = validate_msa(chain.paired_msa_path, chain.sequence)
+        engines = []
+        for settings in self.config.engines:
+            checkpoint = Path(settings.checkpoint_path)
+            if not checkpoint.is_file():
+                raise ValueError(f"Engine checkpoint not found: {checkpoint}")
+            engines.append(
+                {
+                    "engine": settings.engine,
+                    "env_pack_path": str(settings.env_pack_path),
+                    "env_pack_sha256": pack_digest(settings.env_pack_path),
+                    "checkpoint_path": str(checkpoint),
+                    "checkpoint_sha256": _reviewed_checkpoint_digest(settings),
+                    "checkpoint_digest_source": (
+                        "config" if settings.checkpoint_sha256
+                        else "sidecar" if Path(f"{checkpoint}.sha256").is_file()
+                        else "computed"
+                    ),
+                }
+            )
+        reviewed = {
+            "ligands": {"path": str(self.config.ligands_path), "sha256": file_sha256(Path(self.config.ligands_path))},
+            "msas": msas,
+            "msa_manifest": msa_manifest,
+            "engines": engines,
+        }
+        return microstates, reviewed
+
+    def prepare_job(self) -> Job:
+        """Validate inputs, then create and register the job with reviewed digests."""
+        microstates, reviewed = self.preflight()
+        job_id = uuid4().hex
+        run_dir = self._default_run_directory(job_id)
+        if (run_dir / "results" / "predict").exists():
+            raise ValueError("Prediction outputs already exist in run_directory; choose a fresh directory")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        job = Job(
+            id=job_id,
+            tool_name=self.tool_name,
+            run_directory=run_dir,
+            metadata={
+                "section": self.section,
+                "job_name": self.config.job_name,
+                "microstates": len(microstates),
+                "engines": [engine.engine for engine in self.config.engines],
+                "reviewed_inputs": reviewed,
+            },
+        )
+        persist_config(self.config, run_dir)
+        job.save_metadata(run_dir / "metadata.json")
+        record_job(job, registry_path=self.config.registry_path)
+        return job
+
+    # ------------------------------------------------------------------ execution
+    @reported_workflow(LOGGER_NAME)
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
+        """Run engines, map ligand chemistry, run QC and commit the pose manifest."""
+        assert context is not None  # supplied by reported_workflow
+        run_dir = Path(job.run_directory).resolve()
+        published = run_dir / "results" / "predict"
+        work = context.scratch_subdir(f"cadd_fold_predict_{job.id}")
+        output, commit = work / "out", work / "commit"
+        output.mkdir(parents=True, exist_ok=True)
+        commit.mkdir(parents=True, exist_ok=True)
+        metrics: dict[str, float | int | str] = {}
+        extra: dict[str, Any] = {}
+        status = JobStatus.FAILED
+        rows: list[dict[str, Any]] = []
+
+        try:
+            report_stage("inputs", summary="Verifying reviewed inputs")
+            reviewed = job.metadata.get("reviewed_inputs")
+            if not reviewed:
+                logger.warning("No reviewed-input record; reviewing inputs now")
+                _, reviewed = self.preflight()
+            microstates = self._retain_ligands(reviewed, output)
+            requests = self._requests(microstates, reviewed)
+            cache_root = self.config.environment_cache_dir or default_environment_cache_root(
+                context.scratch_dir if context.allocated_runtime else None
+            )
+            runs = [
+                self._run_engine(settings, record, requests, work, output, cache_root, context, run_dir)
+                for settings, record in zip(self.config.engines, reviewed["engines"])
+            ]
+            rows = self._process(runs, requests, output)
+            microstate_rows, metrics, extra, status = self._outcome(runs, requests, rows)
+            write_pose_manifests(commit, rows, allow_partial_ensemble=self.config.allow_partial_ensemble)
+            write_csv(commit / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
+            atomic_write_json(commit / "provenance.json", self._provenance(reviewed, runs))
+        except Exception as error:
+            logger.exception("Prediction failed")
+            metrics["error"] = f"{type(error).__name__}: {error}"
+            extra["error"] = metrics["error"]
+            status = JobStatus.FAILED
+
+        report_stage("publication", summary="Publishing verified prediction outputs")
+        committed, publication_error = self._publish(output, commit, published, rows)
+        if publication_error is not None:
+            context.retain_scratch("Prediction outputs not fully published")
+            extra["retained_scratch"] = str(work)
+            extra["publication_error"] = publication_error
+            metrics["error"] = f"Output publication incomplete ({publication_error}); recover from retained scratch"
+            status = JobStatus.FAILED
+        else:
+            if not context.allocated_runtime:
+                # Local scratch is the run directory; allocated scratch is
+                # released by the framework after all persistence succeeds.
+                shutil.rmtree(work, ignore_errors=True)
+            context.request_scratch_cleanup()
+
+        paths: dict[str, Path] = {"predictions_dir": published}
+        for key, name in (
+            ("pose_manifest", "pose_manifest.csv"),
+            ("usable_pose_manifest", "usable_pose_manifest.csv"),
+            ("pose_manifest_schema", "pose_manifest.schema.json"),
+            ("manifest_checksums", "manifest_checksums.json"),
+            ("microstates", "microstates.csv"),
+            ("provenance", "provenance.json"),
+        ):
+            if name in committed:
+                paths[key] = published / name
+        return Result(job.id, self.tool_name, status, metrics=metrics, paths=paths, extra=extra)
+
+    # ------------------------------------------------------------------ inputs
+    def _retain_ligands(self, reviewed: dict[str, Any], output: Path) -> list[Microstate]:
+        """Copy the library, verify the reviewed digest and parse the retained copy."""
+        library = output / "inputs" / "ligands.sdf"
+        library.parent.mkdir(parents=True, exist_ok=True)
+        copy_verified(Path(self.config.ligands_path), library)
+        digest = file_sha256(library)
+        if digest != reviewed["ligands"]["sha256"]:
+            raise InputChangedError(
+                f"Ligand library {self.config.ligands_path} changed after review "
+                f"(sha256 {digest}, reviewed {reviewed['ligands']['sha256']})"
+            )
+        return load_microstates(library, id_property=self.config.ligand_id_property)
+
+    def _requests(self, microstates: list[Microstate], reviewed: dict[str, Any]) -> list[ComplexRequest]:
+        msas = reviewed["msas"]
+        chains = tuple(
+            ChainInput(
+                chain_ids=tuple(chain.chain_ids),
+                sequence=chain.sequence,
+                unpaired_msa=Path(chain.unpaired_msa_path) if chain.unpaired_msa_path else None,
+                paired_msa=Path(chain.paired_msa_path) if chain.paired_msa_path else None,
+                unpaired_msa_sha256=msas.get(str(chain.unpaired_msa_path)) if chain.unpaired_msa_path else None,
+                paired_msa_sha256=msas.get(str(chain.paired_msa_path)) if chain.paired_msa_path else None,
+            )
+            for chain in self.config.protein_chains
+        )
+        # Chains without an MSA fall back to their query sequence; MSAs of the
+        # other chains are still used. Only an all-missing set disables MSAs.
+        use_msas = any(chain.unpaired_msa is not None for chain in chains)
+        ligand_chain = self.config.ligand_chain_id()
+        return [
+            ComplexRequest(
+                query_id=f"q{index:05d}",
+                microstate=microstate,
+                chains=chains,
+                ligand_chain=ligand_chain,
+                pocket=self.config.pocket(),
+                use_msas=use_msas,
+            )
+            for index, microstate in enumerate(microstates, start=1)
+        ]
+
+    # ------------------------------------------------------------------ engine
+    def _run_engine(
+        self,
+        settings: OpenFold3Settings,
+        record: dict[str, Any],
+        requests: list[ComplexRequest],
+        work: Path,
+        output: Path,
+        cache_root: Path,
+        context: RuntimeContext,
+        run_dir: Path,
+    ) -> _EngineRun:
+        report_stage(f"{settings.engine}_checkpoint", summary="Staging and verifying model parameters")
+        checkpoint = stage_verified_file(
+            Path(settings.checkpoint_path), record["checkpoint_sha256"], cache_root / "files"
+        )
+        engine = OpenFold3Engine(settings, checkpoint_path=checkpoint, checkpoint_sha256=record["checkpoint_sha256"])
+        engine_root = output / "engine" / engine.engine_id
+        engine_work = work / "engine" / engine.engine_id
+        native_out = engine_root / "outputs" if self.config.keep_engine_outputs else engine_work / "outputs"
+        # Live logs: written to persistent storage locally; synchronized from
+        # scratch on allocated workers. Scratch is released by the framework.
+        live_logs = (work / "logs") if context.allocated_runtime else (run_dir / "logs")
+        live_logs.mkdir(parents=True, exist_ok=True)
+        stdout_log = live_logs / f"{engine.engine_id}.stdout.log"
+        stderr_log = live_logs / f"{engine.engine_id}.stderr.log"
+        reporter = current_reporter()
+        if reporter is not None:
+            for stream, source in (("stdout", stdout_log), ("stderr", stderr_log)):
+                reporter.register_log(
+                    run_dir / "logs" / source.name,
+                    label=f"{engine.engine_id} {stream}",
+                    stream=stream,
+                    source=source if context.allocated_runtime else None,
+                )
+        report_stage(f"{engine.engine_id}_environment", summary="Acquiring verified engine environment")
+        with packed_environment(
+            Path(settings.env_pack_path), cache_root, expected_sha256=record["env_pack_sha256"]
+        ) as environment:
+            env = self._engine_environment(environment, engine.environment_variables(engine_work), context)
+            version = self._engine_version(engine, environment, env, engine_work)
+            inputs = engine.write_inputs(requests, engine_root / "inputs")
+            native_out.mkdir(parents=True, exist_ok=True)
+            report_stage(
+                f"{engine.engine_id}_inference",
+                summary=f"Predicting {len(requests)} complexes in one model load",
+            )
+            completed = run_streaming(
+                engine.command(environment, inputs, native_out),
+                cwd=engine_work,
+                stdout_path=stdout_log,
+                stderr_path=stderr_log,
+                env=env,
+            )
+        if completed.returncode != 0:
+            logger.error("%s exited with code %s", engine.engine_id, completed.returncode)
+        (engine_root / "logs").mkdir(parents=True, exist_ok=True)
+        for log in (stdout_log, stderr_log):
+            copy_verified(log, engine_root / "logs" / log.name)
+        predictions = engine.parse(native_out, requests)
+        expected = engine.expected_members(requests)
+        logger.info("%s produced %d of %d requested structures", engine.engine_id, len(predictions), len(expected))
+        return _EngineRun(
+            engine=engine,
+            version=version,
+            environment=environment.provenance(),
+            returncode=completed.returncode,
+            predictions=predictions,
+            expected=expected,
+        )
+
+    @staticmethod
+    def _engine_environment(
+        environment: PackedEnvironment, extra: dict[str, str], context: RuntimeContext
+    ) -> dict[str, str]:
+        """Isolated, offline-by-default environment for the engine subprocess."""
+        # Best-effort: engines receive all inputs locally; block incidental downloads.
+        return pack_environment(environment, threads=context.cpus_per_task, offline=True, extra=extra)
+
+    @staticmethod
+    def _engine_version(engine, environment: PackedEnvironment, env: dict[str, str], work: Path) -> str:
+        work.mkdir(parents=True, exist_ok=True)
+        probe = run_streaming(
+            engine.version_command(environment),
+            cwd=work,
+            stdout_path=work / "version.stdout.log",
+            stderr_path=work / "version.stderr.log",
+            env=env,
+        )
+        version = probe.stdout.strip().splitlines()[-1] if probe.stdout.strip() else ""
+        if probe.returncode != 0 or version not in engine.supported_versions:
+            raise EngineError(
+                f"{engine.engine_id} environment {environment.pack_path} reports version "
+                f"{version or 'unknown'!r}; supported: {sorted(engine.supported_versions)}. "
+                f"{probe.stderr.strip()[-500:]}"
+            )
+        return version
+
+    # ------------------------------------------------------------------ poses
+    def _process(self, runs: list[_EngineRun], requests: list[ComplexRequest], output: Path) -> list[dict[str, Any]]:
+        by_query = {request.query_id: request for request in requests}
+        total = sum(len(run.predictions) for run in runs)
+        report_stage("poses", total=total, unit="poses", summary="Mapping chemistry and running QC")
+        protein_ids = [chain_id for chain in self.config.protein_chains for chain_id in chain.chain_ids]
+        expected = {chain_id: chain.sequence for chain in self.config.protein_chains for chain_id in chain.chain_ids}
+        rows: list[dict[str, Any]] = []
+        for run in runs:
+            for prediction in run.predictions:
+                rows.append(self._pose(run, prediction, by_query[prediction.query_id], protein_ids, expected, output))
+                report_advance(len(rows))
+        return rows
+
+    def _pose(
+        self,
+        run: _EngineRun,
+        prediction: RawPrediction,
+        request: ComplexRequest,
+        protein_ids: list[str],
+        expected: dict[str, str],
+        output: Path,
+    ) -> dict[str, Any]:
+        """Assess one pose.
+
+        Scientific rejections (identity mismatches) become ``fatal`` QC results.
+        Infrastructure failures (copy, unreadable engine output, export, QC
+        invocation) are execution errors: the pose is ``not_assessed`` and the
+        member counts as missing for execution coverage.
+        """
+        microstate = request.microstate
+        engine_id = run.engine.engine_id
+        pose_id = f"{microstate.microstate_id}__{engine_id}__seed{prediction.seed}__sample{prediction.sample}"
+        directory = output / "poses" / engine_id / microstate.microstate_id / pose_id
+        directory.mkdir(parents=True, exist_ok=True)
+        complex_file, receptor_file = directory / "complex.cif", directory / "receptor.pdb"
+        pose_file = directory / "ligand.sdf"
+        fatal: list[str] = []
+        atom_map: dict[int, int] = {}
+        notes: dict[str, Any] = {}
+        execution_error = ""
+        qc: QCOutcome | None = None
+        stage = "copy"
+        try:
+            copy_verified(prediction.structure_path, complex_file)
+            stage = "read"
+            predicted = read_complex(complex_file, protein_chains=protein_ids, ligand_chain=request.ligand_chain)
+            fatal.extend(
+                f"receptor_sequence_mismatch:{chain_id}"
+                for chain_id, sequence in expected.items()
+                if predicted.protein_sequences.get(chain_id) != sequence
+            )
+            stage = "receptor_export"
+            write_receptor_pdb(complex_file, receptor_file, ligand_chain=request.ligand_chain)
+            stage = "mapping"
+            mapping = map_prediction(microstate, predicted.ligand_elements, predicted.ligand_coordinates)
+            fatal.extend(mapping.fatal)
+            atom_map, notes = mapping.atom_map, mapping.notes
+            if mapping.molecule is not None:
+                stage = "pose_export"
+                self._write_pose(mapping.molecule, pose_file, pose_id, microstate, engine_id, prediction)
+            stage = "qc"
+            qc = classify(
+                fatal=fatal,
+                pose_path=pose_file if pose_file.is_file() else None,
+                receptor_path=receptor_file,
+                run_posebusters=self.config.qc.run_posebusters,
+            )
+        except StructureParseError as error:
+            execution_error = f"engine_output_unreadable: {error}"
+        except Exception as error:
+            logger.exception("Execution error in stage %s for pose %s", stage, pose_id)
+            execution_error = f"{stage}: {type(error).__name__}: {error}"
+        if execution_error:
+            pose_file.unlink(missing_ok=True)
+            qc = QCOutcome("not_assessed")
+        assert qc is not None
+        atomic_write_json(
+            directory / "atom_map.json",
+            {"authoritative_heavy_atom_to_predicted_atom": {str(k): v for k, v in atom_map.items()}, "chemistry": notes},
+        )
+        atomic_write_json(directory / "confidence.json", {"engine": engine_id, "native": prediction.confidence})
+        atomic_write_json(
+            directory / "qc.json",
+            {"qc_class": qc.qc_class, "flags": qc.flags, "checks": qc.checks, "execution_error": execution_error},
+            default=str,
+        )
+
+        def relative(path: Path) -> str:
+            return str(path.relative_to(output)) if path.is_file() else ""
+
+        return {
+            "pose_id": pose_id,
+            "parent_id": "",
+            "ligand_id": microstate.ligand_id,
+            "microstate_id": microstate.microstate_id,
+            "source": "cofold",
+            "engine": engine_id,
+            "engine_version": run.version,
+            "seed": prediction.seed,
+            "sample": prediction.sample,
+            "qc_class": qc.qc_class,
+            "qc_flags": qc.flags,
+            "execution_error": execution_error,
+            "ensemble_complete": False,
+            "native_ranking_metric": f"{engine_id}_{prediction.ranking_metric}" if prediction.ranking_metric else "",
+            "native_ranking_score": prediction.ranking_score,
+            "native_confidence_file": relative(directory / "confidence.json"),
+            "pose_file": relative(pose_file),
+            "source_record_index": 1 if pose_file.is_file() else "",
+            "receptor_file": relative(receptor_file),
+            "complex_file": relative(complex_file),
+            "atom_map_file": relative(directory / "atom_map.json"),
+            "qc_file": relative(directory / "qc.json"),
+            "authoritative_ligand_file": "inputs/ligands.sdf",
+            "authoritative_record_index": microstate.record_index,
+            "_query_id": prediction.query_id,
+        }
+
+    @staticmethod
+    def _write_pose(molecule, path: Path, pose_id: str, microstate: Microstate, engine_id: str, prediction: RawPrediction) -> None:
+        from rdkit import Chem
+
+        molecule.SetProp("_Name", pose_id)
+        for key, value in (
+            ("pose_id", pose_id),
+            ("ligand_id", microstate.ligand_id),
+            ("microstate_id", microstate.microstate_id),
+            ("engine", engine_id),
+            ("seed", prediction.seed),
+            ("sample", prediction.sample),
+        ):
+            molecule.SetProp(key, str(value))
+        if prediction.ranking_score is not None:
+            molecule.SetProp(f"{engine_id}_{prediction.ranking_metric}", str(prediction.ranking_score))
+        writer = Chem.SDWriter(str(path))
+        try:
+            writer.write(molecule)
+        finally:
+            writer.close()
+
+    # ------------------------------------------------------------------ outcome
+    def _outcome(
+        self, runs: list[_EngineRun], requests: list[ComplexRequest], rows: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], dict[str, float | int | str], dict[str, Any], JobStatus]:
+        """Compare produced members with the requested ensemble and decide status."""
+        allow_partial = self.config.allow_partial_ensemble
+        by_member = {(row["engine"], row["_query_id"], row["seed"], row["sample"]): row for row in rows}
+        poses_per_group = Counter((row["engine"], row["_query_id"]) for row in rows)
+        missing_records: list[dict[str, Any]] = []
+        microstate_rows: list[dict[str, Any]] = []
+        complete: dict[str, bool] = {}
+        accepted: dict[str, bool] = {}
+        for request in requests:
+            microstate = request.microstate
+            complete[microstate.microstate_id] = True
+            accepted[microstate.microstate_id] = True
+            for run in runs:
+                expected = sorted(member for member in run.expected if member[0] == request.query_id)
+                produced, missing, errors = [], [], 0
+                for _, seed, sample in expected:
+                    row = by_member.get((run.engine.engine_id, request.query_id, seed, sample))
+                    if row is None:
+                        missing.append((seed, sample, "no_engine_output"))
+                    elif row["execution_error"]:
+                        errors += 1
+                        missing.append((seed, sample, row["execution_error"]))
+                    else:
+                        produced.append(row)
+                for seed, sample, reason in missing:
+                    missing_records.append(
+                        {
+                            "microstate_id": microstate.microstate_id,
+                            "engine": run.engine.engine_id,
+                            "seed": seed,
+                            "sample": sample,
+                            "reason": reason,
+                        }
+                    )
+                engine_complete = not missing
+                complete[microstate.microstate_id] &= engine_complete
+                accepted[microstate.microstate_id] &= engine_complete or (allow_partial and bool(produced))
+                microstate_rows.append(
+                    {
+                        "microstate_id": microstate.microstate_id,
+                        "ligand_id": microstate.ligand_id,
+                        "authoritative_record_index": microstate.record_index,
+                        "engine": run.engine.engine_id,
+                        "expected_members": len(expected),
+                        "produced_members": len(produced),
+                        "missing_members": len(missing),
+                        "execution_errors": errors,
+                        "execution_complete": engine_complete,
+                        "poses": poses_per_group[(run.engine.engine_id, request.query_id)],
+                    }
+                )
+        for row in rows:
+            row["ensemble_complete"] = complete[row["microstate_id"]]
+        usable_rows = [row for row in rows if is_usable(row, allow_partial_ensemble=allow_partial)]
+        usable_per_group = Counter((row["engine"], row["microstate_id"]) for row in usable_rows)
+        for record in microstate_rows:
+            usable = usable_per_group[(record["engine"], record["microstate_id"])]
+            record["usable_poses"] = usable
+            assessed = record["produced_members"] > 0
+            record["status"] = "usable" if usable else ("no_valid_pose" if assessed else "no_output")
+        covered = [mid for mid, ok in accepted.items() if ok]
+        usable_microstates = {row["microstate_id"] for row in usable_rows}
+        failed = sorted(mid for mid, ok in accepted.items() if not ok)
+        coverage = len(covered) / len(requests) if requests else 0.0
+        counts = {name: sum(1 for row in rows if row["qc_class"] == name)
+                  for name in ("fatal", "repairable", "plausible", "not_assessed")}
+        metrics: dict[str, float | int | str] = {
+            "microstates_total": len(requests),
+            "microstates_executed": len(covered),
+            "microstates_complete": sum(complete.values()),
+            "microstates_with_usable_pose": len(usable_microstates),
+            "microstates_without_valid_pose": len(set(covered) - usable_microstates),
+            "coverage": coverage,
+            "members_expected": sum(len(run.expected) for run in runs),
+            "members_missing": len(missing_records),
+            "poses_total": len(rows),
+            "poses_fatal": counts["fatal"],
+            "poses_repairable": counts["repairable"],
+            "poses_plausible": counts["plausible"],
+            "poses_not_assessed": counts["not_assessed"],
+        }
+        extra: dict[str, Any] = {
+            "failed_microstates": failed,
+            "incomplete_microstates": sorted(mid for mid, ok in complete.items() if not ok),
+            "microstates_without_valid_pose": sorted(set(covered) - usable_microstates),
+            "missing_members": missing_records[:MAX_REPORTED_MISSING],
+            "missing_members_truncated": len(missing_records) > MAX_REPORTED_MISSING,
+            "allow_partial_ensemble": allow_partial,
+            "engine_returncodes": {run.engine.engine_id: run.returncode for run in runs},
+        }
+        status = JobStatus.COMPLETED
+        if any(run.returncode != 0 for run in runs) or coverage < 1.0:
+            status = JobStatus.FAILED
+            metrics["error"] = (
+                f"Execution incomplete: {len(missing_records)} requested members missing; "
+                f"{len(failed)} of {len(requests)} microstates not covered. Completed microstates are committed"
+            )
+        elif not usable_microstates:
+            status = JobStatus.FAILED
+            metrics["error"] = "No usable hypothesis; see pose_manifest.csv and per-pose qc.json"
+        for row in rows:
+            row.pop("_query_id", None)
+        return microstate_rows, metrics, extra, status
+
+    def _provenance(self, reviewed: dict[str, Any], runs: list[_EngineRun]) -> dict[str, Any]:
+        return {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "reviewed_inputs": reviewed,
+            "msa_policy": self.config.msa.on_missing,
+            "msa_chains": {
+                ",".join(chain.chain_ids): {
+                    "unpaired_msa": str(chain.unpaired_msa_path) if chain.unpaired_msa_path else None,
+                    "paired_msa": str(chain.paired_msa_path) if chain.paired_msa_path else None,
+                }
+                for chain in self.config.protein_chains
+            },
+            "pocket_residues": self.config.pocket_residues,
+            "allow_partial_ensemble": self.config.allow_partial_ensemble,
+            "engines": [
+                {**run.engine.provenance(), "version": run.version, "environment": run.environment, "returncode": run.returncode}
+                for run in runs
+            ],
+        }
+
+    # ------------------------------------------------------------------ publication
+    @staticmethod
+    def _publish(output: Path, commit: Path, published: Path, rows: list[dict[str, Any]]) -> tuple[set[str], str | None]:
+        """Publish data, verify every referenced file, then commit the manifests.
+
+        Returns:
+            tuple: Names of committed manifest files and an error description
+            (``None`` when publication is complete). Filesystem errors (for
+            example ``PermissionError`` on a shared mount) are returned as an
+            error, never raised, so the caller retains scratch for recovery.
+        """
+        try:
+            checksums = {name: file_sha256(output / name) for name in sorted(referenced_files(rows))}
+            if (commit / "pose_manifest.csv").is_file():
+                atomic_write_json(commit / "manifest_checksums.json", {"algorithm": "sha256", "files": checksums})
+            error = "not attempted"
+            for attempt in range(1, PUBLICATION_ATTEMPTS + 1):
+                report = publish_closed_tree(output, published)
+                if not report.complete:
+                    error = f"attempt {attempt}: {len(report.pending)} files pending"
+                    continue
+                mismatched = [
+                    name for name, digest in checksums.items()
+                    if not (published / name).is_file() or file_sha256(published / name) != digest
+                ]
+                if not mismatched:
+                    error = None
+                    break
+                error = f"attempt {attempt}: {len(mismatched)} referenced files failed verification ({mismatched[0]})"
+                for name in mismatched:
+                    (published / name).unlink(missing_ok=True)
+        except OSError as failure:
+            logger.exception("Publication of prediction data failed")
+            return set(), f"data publication failed: {type(failure).__name__}: {failure}"
+        if error is not None:
+            return set(), error
+        committed: set[str] = set()
+        try:
+            for name in COMMIT_ORDER:
+                if (commit / name).is_file():
+                    copy_verified(commit / name, published / name)
+                    committed.add(name)
+        except OSError as failure:
+            logger.exception("Manifest commit failed")
+            for name in committed:
+                try:
+                    (published / name).unlink(missing_ok=True)
+                except OSError:
+                    logger.exception("Could not withdraw committed manifest %s", name)
+            return set(), f"manifest commit failed: {type(failure).__name__}: {failure}"
+        return committed, None
+
+
+def _reviewed_checkpoint_digest(settings: OpenFold3Settings) -> str:
+    """Pinned digest, else the published sidecar, else hash the checkpoint now."""
+    if settings.checkpoint_sha256:
+        return settings.checkpoint_sha256
+    sidecar = Path(f"{settings.checkpoint_path}.sha256")
+    if sidecar.is_file():
+        return sidecar.read_text(encoding="utf-8").split()[0].lower()
+    return file_sha256(Path(settings.checkpoint_path))

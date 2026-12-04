@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "caddforge-fold"
+description = "Protein-ligand cofolding workflows (Cofoldia) for the CADDForge toolbox."
+readme = "README.md"
+requires-python = ">=3.10"
+# Cofolding engines are not Python dependencies: each runs from its own
+# verified conda-pack environment (see src/cadd_fold/engines).
+# caddforge.core.env_cache (with reviewed-digest enforcement) and the CIFS-safe
+# pack-env first ship in the next core release, planned as 0.26.0 (not yet
+# tagged or published); workspace development uses an editable core checkout.
+dependencies = [
+  "caddforge-core>=0.26.0",
+  "caddforge-md>=0.15.0",
+  "gemmi==0.7.5",
+  "numpy>=1.26",
+  "posebusters==0.6.5",
+  "pyyaml>=6.0",
+  "rdkit>=2024.9.2",
+]
+dynamic = ["version"]
+authors = [
+  { name = "Manuel Sellner", email = "manuel.sellner@idorsia.com" },
+  { name = "Christoph Sager", email = "christoph.sager@idorsia.com" },
+]
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[project.entry-points."caddforge.tools"]
+fold-colabfold-search = "cadd_fold.tool:ColabFoldSearchTool"
+fold-databases = "cadd_fold.tool:DatabasesTool"
+fold-predict = "cadd_fold.tool:PredictTool"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cadd_fold"]
+
+[tool.pytest.ini_options]
+markers = [
+  "external: requires real engine environments, weights or reference databases",
+  "slow: long-running scientific integration test excluded from the default CI suite",
+]
