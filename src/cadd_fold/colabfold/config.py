@@ -10,6 +10,7 @@ from typing import Any, Literal
 from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..runtime import node_local_path
 from ..sequences import normalize_sequence, validate_chain_ids
 
 _QUERY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -195,10 +196,15 @@ class ColabFoldSearchConfig(BaseConfig):
     )
     threads: int | None = Field(default=None, ge=1, description="MMseqs2 threads; defaults to the allocated CPUs.")
 
-    @field_validator("databases_dir", "colabfold_env_pack_path", "environment_cache_dir", "msa_cache_dir")
+    @field_validator("databases_dir", "colabfold_env_pack_path", "msa_cache_dir")
     @classmethod
     def _paths(cls, value: Path | None) -> Path | None:
         return None if value is None else _expand(value)
+
+    @field_validator("environment_cache_dir")
+    @classmethod
+    def _node_local(cls, value: Path | None) -> Path | None:
+        return None if value is None else node_local_path(value)
 
     @model_validator(mode="after")
     def _validate(self) -> ColabFoldSearchConfig:

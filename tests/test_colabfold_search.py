@@ -105,6 +105,14 @@ def test_show_config_exposes_every_field_without_server_url(monkeypatch):
     ColabFoldSearchConfig.model_validate(payload)
 
 
+def test_node_local_cache_dir_keeps_submit_host_symlinks(search_env, tmp_path):
+    target = tmp_path / "data" / "scratch"
+    target.mkdir(parents=True)
+    (tmp_path / "scratch").symlink_to(target)
+    cache = tmp_path / "scratch" / "user" / "envs"
+    assert search_env["make"](environment_cache_dir=cache).environment_cache_dir == cache
+
+
 def test_validation(search_env):
     make = search_env["make"]
     with pytest.raises(ValueError, match="requires an http"):

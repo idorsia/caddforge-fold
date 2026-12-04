@@ -68,6 +68,23 @@ def _run(config):
     return job, workflow.run(job)
 
 
+def test_node_local_cache_dir_keeps_submit_host_symlinks(cofoldia_config, tmp_path):
+    """Compute nodes may lack the submit host's symlink target (e.g. /scratch -> /data)."""
+    from cadd_fold.predict.config import PredictConfig
+
+    target = tmp_path / "data" / "scratch"
+    target.mkdir(parents=True)
+    link = tmp_path / "scratch"
+    link.symlink_to(target)
+    cache = link / "user" / "envs"
+    config = cofoldia_config(environment_cache_dir=cache)
+    assert config.environment_cache_dir == cache
+    predict = PredictConfig.model_validate(
+        {**config.model_dump(include={"protein_chains", "ligands_path", "engines"}), "environment_cache_dir": cache}
+    )
+    assert predict.environment_cache_dir == cache
+
+
 def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
     from cadd_docking.gnina import GninaConfig
     from caddforge import plugins

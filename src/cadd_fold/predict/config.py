@@ -9,6 +9,7 @@ from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..engines.openfold3 import OpenFold3Settings
+from ..runtime import node_local_path
 from ..sequences import normalize_sequence, validate_chain_ids
 
 LIGAND_CHAIN_CANDIDATES = ("L", "Z", "Y", "X", "W", "V")
@@ -131,7 +132,7 @@ class PredictConfig(BaseConfig):
         if self.msa_manifest_path is not None:
             self.msa_manifest_path = Path(self.msa_manifest_path).expanduser().resolve()
         if self.environment_cache_dir is not None:
-            self.environment_cache_dir = Path(self.environment_cache_dir).expanduser().resolve()
+            self.environment_cache_dir = node_local_path(self.environment_cache_dir)
         chain_ids = [chain_id for chain in self.protein_chains for chain_id in chain.chain_ids]
         if len(set(chain_ids)) != len(chain_ids):
             raise ValueError("Protein chain ids must be unique")

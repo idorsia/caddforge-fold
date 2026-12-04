@@ -35,6 +35,7 @@ from pydantic import (
 from ..colabfold.config import DatabaseSelection, SearchDatabases, SearchSettings
 from ..engines.openfold3 import OpenFold3Settings
 from ..predict.config import ProteinChain, QCOptions, parse_pocket_residue
+from ..runtime import node_local_path
 
 _GPU_OPTION = re.compile(r"^(--gres(=|\s+)\S*gpu|--gpus(-per-\w+)?(=|\s+)|-G(\s*|=)\d)")
 #: BaseConfig fields a phase may override (sbatch_options never inherit).
@@ -234,10 +235,15 @@ class CofoldiaConfig(BaseConfig):
     clustering_post_docking: ClusteringPhase = Field(default_factory=ClusteringPhase)
     orchestration: OrchestrationSettings = Field(default_factory=OrchestrationSettings)
 
-    @field_validator("ligands_path", "environment_cache_dir")
+    @field_validator("ligands_path")
     @classmethod
     def _absolute(cls, value: Path | None) -> Path | None:
         return None if value is None else Path(os.path.expandvars(str(value))).expanduser().resolve()
+
+    @field_validator("environment_cache_dir")
+    @classmethod
+    def _node_local(cls, value: Path | None) -> Path | None:
+        return None if value is None else node_local_path(value)
 
     @model_validator(mode="after")
     def _validate(self) -> CofoldiaConfig:

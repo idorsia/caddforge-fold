@@ -23,6 +23,22 @@ class InputChangedError(RuntimeError):
     """An input no longer matches the digest reviewed at submission."""
 
 
+def node_local_path(value: Path | str) -> Path:
+    """Expand ``~``/``${VAR}`` and make a compute-node path absolute without resolving links.
+
+    Node-local paths such as environment caches are interpreted on the worker. Resolving
+    symbolic links on the submitting host (for example ``/scratch`` linked to a local data
+    volume) would bind a path that does not exist on compute nodes.
+
+    Args:
+        value: Configured path.
+
+    Returns:
+        Path: Normalized absolute path.
+    """
+    return Path(os.path.abspath(os.path.expanduser(os.path.expandvars(str(value)))))
+
+
 def pack_environment(
     environment: PackedEnvironment,
     *,

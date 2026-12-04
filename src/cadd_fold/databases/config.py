@@ -9,6 +9,7 @@ from typing import Any, Literal
 from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..runtime import node_local_path
 from .catalog import (
     CATALOG,
     MMSEQS_RECIPES,
@@ -160,10 +161,15 @@ class DatabasesConfig(BaseConfig):
     )
     download: DownloadOptions = Field(default_factory=DownloadOptions)
 
-    @field_validator("archive_dir", "databases_dir", "colabfold_env_pack_path", "environment_cache_dir")
+    @field_validator("archive_dir", "databases_dir", "colabfold_env_pack_path")
     @classmethod
     def _paths(cls, value: Path | None) -> Path | None:
         return None if value is None else _expand(value)
+
+    @field_validator("environment_cache_dir")
+    @classmethod
+    def _node_local(cls, value: Path | None) -> Path | None:
+        return None if value is None else node_local_path(value)
 
     @field_validator("work_dirs")
     @classmethod
