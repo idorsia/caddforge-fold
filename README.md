@@ -70,7 +70,7 @@ engines:
   - engine: openfold3
     env_pack_path: /path/to/cadd-fold-openfold3-0.5.1.tar.gz
     checkpoint_path: /path/to/of3-ob-2025-06-30-174k.pt
-    seeds: [42]
+    seeds: [42, 43]
     diffusion_samples: 5
 sbatch_options: ["--gres=gpu:1"]
 ```

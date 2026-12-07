@@ -100,7 +100,7 @@ GninaSettings = _tool_settings(
         "receptor_path", "ligand_path", "ligand_paths", "autobox_ligand_path",
         "center_x", "center_y", "center_z", "size_x", "size_y", "size_z",
     },
-    {"no_gpu": True, "num_modes": 3, "autobox_add": 4.0},
+    {"no_gpu": True, "num_modes": 5, "autobox_add": 4.0},
 )
 
 

@@ -45,7 +45,11 @@ class OpenFold3Settings(BaseModel):
         default=None,
         description="Expected SHA-256 of the checkpoint; the computed digest is always recorded.",
     )
-    seeds: list[int] = Field(default_factory=lambda: [42], min_length=1)
+    seeds: list[int] = Field(
+        default_factory=lambda: [42, 43],
+        min_length=1,
+        description="Model seeds; each seed runs the trunk once and yields diffusion_samples poses.",
+    )
     diffusion_samples: int = Field(default=5, ge=1, description="Diffusion samples per seed.")
     use_pocket_constraint: bool = Field(
         default=True, description="Pass the configured pocket as an OpenFold3 pocket constraint."
