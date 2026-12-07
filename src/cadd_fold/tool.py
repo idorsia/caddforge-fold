@@ -36,6 +36,11 @@ class CofoldiaTool(ToolPlugin):
         OutputPort("microstates", ArtifactKind.TABULAR_SCORES, "microstates"),
         OutputPort("complexes", ArtifactKind.PROTEIN_STRUCTURE, "hypotheses", path_collection_column="receptor_file"),
         OutputPort("ligands", ArtifactKind.POSE_COLLECTION, "hypotheses", path_collection_column="pose_file"),
+        OutputPort("minimized_complexes", ArtifactKind.PROTEIN_STRUCTURE, "hypotheses",
+                   path_collection_column="minimized_complex_file",
+                   description="Minimized complexes of the hypotheses whose minimization produced structures."),
+        OutputPort("minimized_ligands", ArtifactKind.POSE_COLLECTION, "hypotheses",
+                   path_collection_column="minimized_pose_file"),
         OutputPort("result_record", ArtifactKind.FILE, "result_record"),
     )
     resume_spec = ToolResumeSpec(_cofoldia_resume_inspect, lambda job, config: config, coordinator_only=True)

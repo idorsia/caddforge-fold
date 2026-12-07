@@ -36,6 +36,12 @@ def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
     gnina.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE / "fake_gnina.py"}" "$@"\n')
     gnina.chmod(0o755)
     root = predict_inputs["root"]
+    # The fake receptors are backbone-only; md/minimize is replaced by its result contract.
+    from cadd_md.minimize.workflow import MinimizeWorkflow
+    from fake_minimize import fake_minimize_run
+
+    monkeypatch.setattr(MinimizeWorkflow, "run", fake_minimize_run)
+    monkeypatch.setenv("FAKE_MINIMIZE_LOG", str(tmp_path / "minimize_calls.jsonl"))
 
     def make(**overrides):
         values = {
@@ -52,6 +58,7 @@ def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
             "msa": {"on_missing": "fail"},
             "prediction": {"chunk_size": 2, "qc": {"run_posebusters": False, "workers": 1}},
             "docking": {"gnina": {"gnina_executable": str(gnina), "num_modes": 2}, "run_posebusters": False},
+            "minimization": {"settings": {"residue_states": {"A:18": "HIE"}}},
             "orchestration": {"poll_interval_seconds": 0.1},
         }
         values.update(overrides)
@@ -104,6 +111,12 @@ def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
 
     assert set(payload["prediction"]["engine_compute"]["openfold3"]) == set(PhaseCompute.model_fields)
     assert payload["docking"]["compute"]["slurm_cpus_per_task"] == 8
+    from cadd_fold.cofoldia.config import MINIMIZE_BOUND_FIELDS, MinimizeSettings
+
+    assert set(payload["minimization"]["settings"]) == set(MinimizeSettings.model_fields)
+    assert not MINIMIZE_BOUND_FIELDS & set(payload["minimization"]["settings"])
+    assert payload["minimization"]["settings"]["mode"] == "pocket_restrained"
+    assert payload["minimization"]["compute"]["slurm_cpus_per_task"] == 8
     # Generated from GninaConfig: everything except BaseConfig and the bound inputs/box.
     assert "exhaustiveness" in payload["docking"]["gnina"] and "receptor_path" not in payload["docking"]["gnina"]
     assert set(GninaSettings.model_fields) < set(GninaConfig.model_fields)
@@ -162,6 +175,51 @@ def test_end_to_end_predict_cluster_dock_cluster(cofoldia_config, tmp_path):
     # Phase graphs are declared children of the coordinator.
     coordinator = json.loads((job.run_directory / "metadata.json").read_text())
     assert len(coordinator["metadata"]["child_job_ids"]) == len(state["phases"])
+
+
+def test_minimization_of_final_hypotheses(cofoldia_config, tmp_path):
+    """One md/minimize job per hypothesis, bound inputs, both coordinate sets kept."""
+    job, result = _run(cofoldia_config())
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    hypotheses = _rows(result.paths["hypotheses"])
+    assert hypotheses and all(row["minimization_status"] == "minimized" for row in hypotheses)
+    assert result.metrics["hypotheses_minimized"] == len(hypotheses)
+    assert result.metrics["hypotheses_minimization_flagged"] == len(hypotheses)
+    base = Path(result.paths["hypotheses"]).parent
+    checksums = json.loads((base / "manifest_checksums.json").read_text())["files"]
+    for row in hypotheses:
+        assert row["pose_file"] != row["minimized_pose_file"]  # the unminimized pose is kept
+        assert (base / row["minimized_pose_file"]).is_file() and row["minimized_pose_file"] in checksums
+        assert row["minimization_flags"] == "residual_one_four_overlaps"
+        assert float(row["minimization_physical_energy_change_kj_mol"]) == pytest.approx(-50.0)
+    calls = [json.loads(line) for line in (tmp_path / "minimize_calls.jsonl").read_text().splitlines()]
+    assert sorted(call["pose_id"] for call in calls) == sorted(row["pose_id"] for row in hypotheses)
+    assert all(call["terminal_oxt"] == "reconstruct" and call["mode"] == "pocket_restrained"
+               and call["residue_states"] == {"A:18": "HIE"} and call["protein_pdb_path"] for call in calls)
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert any(name.startswith("minimize-") for name in state["phases"])
+
+
+def test_failed_minimization_keeps_the_hypothesis(cofoldia_config, monkeypatch):
+    monkeypatch.setenv("FAKE_MINIMIZE_FAIL", "__")  # every pose id
+    _, result = _run(cofoldia_config())
+    assert result.status == JobStatus.COMPLETED and result.metrics["coverage"] == 1.0
+    hypotheses = _rows(result.paths["hypotheses"])
+    assert hypotheses and all(row["minimization_status"] == "failed" and "injected" in row["minimization_error"]
+                              and not row["minimized_pose_file"] and row["pose_file"] for row in hypotheses)
+    assert result.metrics["hypotheses_minimization_failed"] == len(hypotheses)
+
+
+def test_minimization_requires_explicit_histidine_states(cofoldia_config):
+    with pytest.raises(ValueError, match=r"A:18"):
+        cofoldia_config(minimization={})
+    disabled = cofoldia_config(minimization={"enabled": False})
+    _, result = _run(disabled)
+    assert result.status == JobStatus.COMPLETED
+    assert {row["minimization_status"] for row in _rows(result.paths["hypotheses"])} == {"not_run"}
+    with pytest.raises(ValueError, match="configured for CPU"):
+        cofoldia_config(minimization={"settings": {"residue_states": {"A:18": "HIE"}},
+                                      "compute": {"sbatch_options": ["--gres=gpu:1"]}})
 
 
 def test_failed_docking_reduces_coverage_and_resume_reuses_completed_work(cofoldia_config, monkeypatch, tmp_path):

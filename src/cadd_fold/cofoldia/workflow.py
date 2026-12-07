@@ -90,6 +90,24 @@ HYPOTHESIS_COLUMNS = (
     "qc_file",
 )
 PATH_COLUMNS = ("pose_file", "receptor_file", "complex_file", "atom_map_file", "qc_file")
+#: md/minimize outputs of a hypothesis; the unminimized paths above are always kept.
+MINIMIZED_PATH_COLUMNS = (
+    "minimized_pose_file",
+    "minimized_receptor_file",
+    "minimized_complex_file",
+    "minimization_diagnostics_file",
+)
+MINIMIZATION_COLUMNS = (
+    "minimization_status",  # minimized | quality_rejected | failed | not_run
+    "minimization_convergence",
+    "minimization_flags",
+    "minimization_ligand_rmsd_angstrom",
+    "minimization_ligand_max_displacement_angstrom",
+    "minimization_pocket_backbone_rmsd_angstrom",
+    "minimization_physical_energy_change_kj_mol",
+    "minimization_error",
+    *MINIMIZED_PATH_COLUMNS,
+)
 MICROSTATE_COLUMNS = ("microstate_id", "ligand_id", "chunk", "status", "failure", "hypotheses")
 
 
@@ -213,6 +231,17 @@ class CofoldiaWorkflow(Workflow):
                         )
                     except Exception as error:
                         raise ValueError(f"{name}.settings is invalid: {error}") from error
+            if self.config.minimization.enabled:
+                from cadd_md.minimize import MinimizeConfig
+
+                try:
+                    MinimizeConfig.model_validate(
+                        {**self.config.minimization.settings.model_dump(mode="json"),
+                         "protein_pdb_path": root / "receptor.pdb", "ligand_path": root / "ligand.sdf",
+                         "terminal_oxt": "reconstruct"}
+                    )
+                except Exception as error:
+                    raise ValueError(f"minimization.settings is invalid: {error}") from error
 
     def _write_chunks(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
         """Chunk by ligand (microstates of one ligand stay together) and retain inputs."""
@@ -292,7 +321,9 @@ class CofoldiaWorkflow(Workflow):
 
             cluster2 = self._cluster_phase("cluster2", self.config.clustering_post_docking, chunk_outcomes,
                                            cluster2_inputs, failures, prefix="c2")
-            return self._finalize(chunk_outcomes, cluster1, docking, cluster2, failures)
+            hypotheses = self._hypotheses(chunk_outcomes, cluster1, docking, cluster2)
+            minimization = self._minimization_phase(chunk_outcomes, hypotheses)
+            return self._finalize(chunk_outcomes, hypotheses, minimization, failures)
         except InterruptedError as error:
             return Result(job.id, self.tool_name, JobStatus.CANCELLED, metrics={"error": str(error)})
 
@@ -736,26 +767,21 @@ class CofoldiaWorkflow(Workflow):
             return {"children": []}
         return json.loads(path.read_text(encoding="utf-8"))
 
-    # ------------------------------------------------------------------ finalize
-    def _finalize(
+    # ------------------------------------------------------------------ hypotheses
+    def _hypotheses(
         self,
         chunks: list[dict[str, Any]],
         cluster1: dict[int, dict[str, str]],
         docking: dict[int, str],
         cluster2: dict[int, dict[str, str]],
-        failures: dict[str, str],
-    ) -> Result:
-        """Commit hypotheses, per-microstate outcomes and coverage (Case A)."""
-        assert self.root is not None
-        report_stage("finalize", summary="Committing hypotheses and coverage")
-        output = self.root / "results" / OUTPUT_NAME
-        output.mkdir(parents=True, exist_ok=True)
+    ) -> dict[int, dict[str, Any]]:
+        """Final hypotheses per chunk from the last enabled phase (absolute paths)."""
         c1_of: dict[str, str] = {}
         for paths in cluster1.values():
             membership = paths.get("membership")
             if membership and Path(membership).is_file():
                 c1_of.update({row["pose_id"]: row.get("cluster_id", "") for row in _rows(Path(membership))})
-        hypotheses: list[dict[str, Any]] = []
+        result: dict[int, dict[str, Any]] = {}
         for chunk in chunks:
             index = chunk["index"]
             if self.config.clustering_post_docking.enabled and index in cluster2:
@@ -776,6 +802,8 @@ class CofoldiaWorkflow(Workflow):
                     rows.extend({**row, "_source": manifest} for row in _rows(Path(manifest)))
                 source = None
                 stage = "prediction"
+            records = []
+            sources = sorted({str(row.get("_source") or source) for row in rows})
             for row in rows:
                 row_source = Path(row.pop("_source", None) or source)
                 record = {column: row.get(column, "") for column in HYPOTHESIS_COLUMNS}
@@ -787,8 +815,109 @@ class CofoldiaWorkflow(Workflow):
                 record["cluster_pre_docking_id"] = c1_of.get(row["pose_id"]) or c1_of.get(lineage, "")
                 for column in PATH_COLUMNS:
                     value = row.get(column, "")
-                    record[column] = os.path.relpath(_resolve(row_source, value), output) if value else ""
+                    record[column] = str(_resolve(row_source, value)) if value else ""
                 record["source_record_index"] = row.get("source_record_index", "")
+                records.append(record)
+            result[index] = {"sources": sources, "rows": records}
+        return result
+
+    def _minimization_phase(
+        self, chunks: list[dict[str, Any]], hypotheses: dict[int, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """One md/minimize job per final hypothesis; failures keep the unminimized hypothesis."""
+        phase = self.config.minimization
+        if not phase.enabled:
+            return {}
+        from cadd_md.minimize import MinimizeConfig
+
+        report_stage("minimization", summary="OpenMM minimization of the final hypotheses")
+        runtime = self.config.phase_runtime(phase.compute)
+        settings = phase.settings.model_dump(mode="json")
+        if settings.get("platform", "CPU") == "CPU":
+            settings["cpu_threads"] = int(runtime["slurm_cpus_per_task"] or 1)
+        planned = [(chunk, hypotheses[chunk["index"]]) for chunk in chunks
+                   if hypotheses.get(chunk["index"], {}).get("rows")]
+        share = max(1, phase.max_concurrent // max(1, len(planned))) if phase.max_concurrent else None
+        parents: dict[int, Job] = {}
+        for chunk, entry in planned:
+            specs, preparation = [], []
+            for row in entry["rows"]:
+                key = safe_identifier(row["pose_id"])
+                metadata = {"pose_id": row["pose_id"], "microstate_id": row["microstate_id"],
+                            "ligand_id": row["ligand_id"]}
+                try:
+                    config = MinimizeConfig.model_validate(
+                        {
+                            **settings,
+                            "protein_pdb_path": row["receptor_file"],
+                            "ligand_path": self._single_record(row, key),
+                            # Predicted receptors omit the chain-terminal OXT.
+                            "terminal_oxt": "reconstruct",
+                            **runtime,
+                        }
+                    )
+                except Exception as error:  # noqa: BLE001 - one hypothesis, reported and kept unminimized
+                    preparation.append({"key": key, "error": f"{type(error).__name__}: {error}", "metadata": metadata})
+                    continue
+                specs.append(ChildSpec(key, "md/minimize", config, metadata))
+            parents[chunk["index"]] = self._phase(
+                f"minimize-{chunk['index']:04d}", specs, collect_children, phase.compute,
+                inputs=entry["sources"], max_concurrent=share, preparation_failures=preparation,
+            )
+        self._wait(list(parents.values()))
+        outcomes: dict[str, dict[str, Any]] = {}
+        for parent in parents.values():
+            entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
+            for item in entry.get("preparation_failures", []):
+                outcomes[item["metadata"]["pose_id"]] = {"status": "failed", "error": f"preparation: {item['error']}"}
+            pose_of = {child["key"]: child["metadata"]["pose_id"] for child in entry["children"]}
+            for child in self._phase_record(parent)["children"]:
+                if child["key"] in pose_of:
+                    outcomes[pose_of[child["key"]]] = _minimization_outcome(child)
+            for pose_id in pose_of.values():
+                outcomes.setdefault(pose_id, {"status": "failed", "error": "minimization produced no committed result"})
+        return outcomes
+
+    def _single_record(self, row: dict[str, Any], key: str) -> Path:
+        """The hypothesis ligand as a one-record SDF (md/minimize reads exactly one molecule)."""
+        path = Path(row["pose_file"])
+        index = int(row.get("source_record_index") or 1)
+        records = list(iter_sdf_records(path))
+        if len(records) == 1 and index == 1:
+            return path
+        assert self.root is not None
+        single = self.root / "inputs" / "minimization" / f"{key}.sdf"
+        single.parent.mkdir(parents=True, exist_ok=True)
+        single.write_text(_terminated(records[index - 1]), encoding="utf-8")
+        return single
+
+    # ------------------------------------------------------------------ finalize
+    def _finalize(
+        self,
+        chunks: list[dict[str, Any]],
+        hypotheses_by_chunk: dict[int, dict[str, Any]],
+        minimization: dict[str, dict[str, Any]],
+        failures: dict[str, str],
+    ) -> Result:
+        """Commit hypotheses, per-microstate outcomes and coverage (Case A)."""
+        assert self.root is not None
+        report_stage("finalize", summary="Committing hypotheses and coverage")
+        output = self.root / "results" / OUTPUT_NAME
+        output.mkdir(parents=True, exist_ok=True)
+        enabled = self.config.minimization.enabled
+        hypotheses: list[dict[str, Any]] = []
+        for chunk in chunks:
+            for row in hypotheses_by_chunk.get(chunk["index"], {}).get("rows", []):
+                record = dict(row)
+                outcome = minimization.get(row["pose_id"], {}) if enabled else {}
+                for column in MINIMIZATION_COLUMNS:
+                    record[column] = outcome.get(column, "")
+                record["minimization_status"] = outcome.get("status", "failed" if enabled else "not_run")
+                record["minimization_error"] = outcome.get("error", "" if not enabled or outcome else
+                                                           "hypothesis was not minimized")
+                for column in (*PATH_COLUMNS, *MINIMIZED_PATH_COLUMNS):
+                    value = record.get(column, "")
+                    record[column] = os.path.relpath(value, output) if value else ""
                 hypotheses.append(record)
         counts = Counter(row["microstate_id"] for row in hypotheses)
         microstate_rows = []
@@ -802,10 +931,10 @@ class CofoldiaWorkflow(Workflow):
         total = len(microstate_rows)
         failed = sorted(row["microstate_id"] for row in microstate_rows if row["status"] == "failed")
         coverage = (total - len(failed)) / total if total else 0.0
-        _write_csv(output / "hypotheses.csv", HYPOTHESIS_COLUMNS, hypotheses)
+        _write_csv(output / "hypotheses.csv", (*HYPOTHESIS_COLUMNS, *MINIMIZATION_COLUMNS), hypotheses)
         _write_csv(output / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
         referenced = {
-            value for row in hypotheses for column in PATH_COLUMNS
+            value for row in hypotheses for column in (*PATH_COLUMNS, *MINIMIZED_PATH_COLUMNS)
             if (value := row[column])
         }
         atomic_write_json(
@@ -825,6 +954,11 @@ class CofoldiaWorkflow(Workflow):
             "hypotheses": len(hypotheses),
             "hypotheses_cofolded": sum(1 for row in hypotheses if row["source"] != "gnina"),
             "hypotheses_docked": sum(1 for row in hypotheses if row["source"] == "gnina"),
+            "hypotheses_minimized": sum(1 for row in hypotheses if row["minimization_status"] == "minimized"),
+            "hypotheses_minimization_failed": sum(
+                1 for row in hypotheses if row["minimization_status"] in {"failed", "quality_rejected"}
+            ),
+            "hypotheses_minimization_flagged": sum(1 for row in hypotheses if row["minimization_flags"]),
         }
         status = JobStatus.COMPLETED
         if coverage < self.config.campaign.min_coverage:
@@ -920,3 +1054,52 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
         for row in rows:
             writer.writerow({column: "" if row.get(column) is None else row.get(column) for column in columns})
     temporary.replace(path)
+
+
+def _minimization_outcome(child: dict[str, Any]) -> dict[str, Any]:
+    """Hypothesis columns from one committed md/minimize child record.
+
+    A strict-quality rejection keeps its finite structures (``quality_rejected``);
+    any other failure keeps only the error. Energies are diagnostics of the physical
+    model, not affinities.
+    """
+    paths, metrics = child.get("paths", {}), child.get("metrics", {})
+    flags: list[str] = []
+    record_path = paths.get("result_record")
+    if record_path and Path(record_path).is_file():
+        try:
+            extra = json.loads(Path(record_path).read_text(encoding="utf-8")).get("extra", {})
+            flags = [str(item.get("code", item)) if isinstance(item, dict) else str(item)
+                     for item in extra.get("quality_flags", [])]
+        except (OSError, ValueError):
+            logger.warning("Unreadable minimization result record %s", record_path, exc_info=True)
+    files = {
+        "minimized_pose_file": paths.get("minimized_ligand", ""),
+        "minimized_receptor_file": paths.get("minimized_protein", ""),
+        "minimized_complex_file": paths.get("minimized_complex", ""),
+        "minimization_diagnostics_file": paths.get("diagnostics", ""),
+    }
+    files = {column: value if value and Path(value).is_file() else "" for column, value in files.items()}
+    completed = child.get("status") == JobStatus.COMPLETED.value
+    if not completed and not files["minimized_pose_file"]:
+        return {"status": "failed", "error": child.get("error") or f"md/minimize {child.get('status', 'MISSING')}"}
+
+    def value(name: str) -> Any:
+        return metrics.get(name, "")
+
+    energy = ""
+    if isinstance(value("final_physical_energy_kj_mol"), (int, float)) and isinstance(
+        value("initial_physical_energy_kj_mol"), (int, float)
+    ):
+        energy = value("final_physical_energy_kj_mol") - value("initial_physical_energy_kj_mol")
+    return {
+        "status": "minimized" if completed else "quality_rejected",
+        "error": "" if completed else child.get("error", ""),
+        "minimization_convergence": value("convergence_status"),
+        "minimization_flags": ";".join(flags),
+        "minimization_ligand_rmsd_angstrom": value("ligand_heavy_atom_rmsd_angstrom"),
+        "minimization_ligand_max_displacement_angstrom": value("ligand_maximum_displacement_angstrom"),
+        "minimization_pocket_backbone_rmsd_angstrom": value("pocket_backbone_heavy_atom_rmsd_angstrom"),
+        "minimization_physical_energy_change_kj_mol": energy,
+        **files,
+    }

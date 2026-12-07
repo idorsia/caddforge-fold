@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from cadd_docking.gnina import GninaConfig
 from cadd_md.cluster_complexes import ClusterComplexesConfig
+from cadd_md.minimize.config import MinimizeConfig
 from caddforge.config import BaseConfig
 from pydantic import (
     BaseModel,
@@ -101,6 +102,24 @@ GninaSettings = _tool_settings(
         "center_x", "center_y", "center_z", "size_x", "size_y", "size_z",
     },
     {"no_gpu": True, "num_modes": 5, "autobox_add": 4.0},
+)
+#: md/minimize settings without the per-hypothesis inputs and the fields Cofoldia
+#: binds. Receptors are single predicted proteins (no cofactors, metals, ions or
+#: prepared Amber files); the missing chain-terminal OXT of predictions is
+#: reconstructed and CPU threads follow the allocation.
+MINIMIZE_BOUND_FIELDS = frozenset(
+    {
+        "complex_pdb_path", "protein_pdb_path", "ligand_path", "lig_resname", "ligand_atom_map_path",
+        "ligand_net_charge", "protein_states_path", "protein_links_path", "cofactors",
+        "isolated_ion_residue_indices", "metal_sites", "amber_topology_path", "amber_coordinates_path",
+        "amber_mapping_path", "component_mobility", "terminal_oxt", "cpu_threads",
+    }
+)
+MinimizeSettings = _tool_settings(
+    "MinimizeSettings",
+    MinimizeConfig,
+    set(MINIMIZE_BOUND_FIELDS),
+    {"mode": "pocket_restrained"},
 )
 
 
@@ -243,6 +262,28 @@ class DockingPhase(BaseModel):
         return self
 
 
+class MinimizationPhase(BaseModel):
+    """md/minimize per final hypothesis (cluster-#2 representative), CPU by default.
+
+    Each hypothesis is minimized in its own receptor (OpenMM, ff14SB/GAFF2/AM1-BCC,
+    OBC2 implicit solvent; pocket-restrained by default). Original and minimized
+    coordinates are both kept; quality flags are reported, not used to discard
+    hypotheses. A failed minimization keeps the unminimized hypothesis. The worker
+    pack of this phase needs AmberTools (pdb4amber, antechamber, sqm, parmchk2,
+    tleap) and ParmEd.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True)
+    settings: MinimizeSettings = Field(default_factory=MinimizeSettings)  # type: ignore[valid-type]
+    max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent minimization array tasks.")
+    compute: PhaseCompute = Field(  # type: ignore[valid-type]
+        default_factory=lambda: PhaseCompute(slurm_cpus_per_task=8),
+        description="Minimization task compute (8 CPUs by default; OpenMM CPU threads follow the allocation).",
+    )
+
+
 class CofoldiaConfig(BaseConfig):
     """Cofold one receptor with a ligand library, cluster, dock with GNINA and cluster again."""
 
@@ -264,6 +305,7 @@ class CofoldiaConfig(BaseConfig):
     clustering_pre_docking: ClusteringPhase = Field(default_factory=ClusteringPhase)
     docking: DockingPhase = Field(default_factory=DockingPhase)
     clustering_post_docking: ClusteringPhase = Field(default_factory=ClusteringPhase)
+    minimization: MinimizationPhase = Field(default_factory=MinimizationPhase)
     orchestration: OrchestrationSettings = Field(default_factory=OrchestrationSettings)
 
     @field_validator("ligands_path")
@@ -299,6 +341,7 @@ class CofoldiaConfig(BaseConfig):
             ("clustering_pre_docking", self.clustering_pre_docking.compute, True),
             ("clustering_post_docking", self.clustering_post_docking.compute, True),
             ("docking", self.docking.compute, bool(self.docking.gnina.no_gpu)),
+            ("minimization", self.minimization.compute, self.minimization.settings.platform in {"CPU", "Reference"}),
         ):
             gpu = any(_GPU_OPTION.match(option.strip()) for option in compute.sbatch_options)
             backend = compute.backend or self.backend
@@ -308,7 +351,33 @@ class CofoldiaConfig(BaseConfig):
                 )
             if cpu_only and gpu:
                 raise ValueError(f"{name}.compute requests a GPU but the phase is configured for CPU")
+        if self.minimization.enabled:
+            self._require_histidine_states()
         return self
+
+    def _require_histidine_states(self) -> None:
+        """Histidine tautomers/charges are explicit decisions, never inferred for minimization.
+
+        Predicted receptors carry no hydrogens, and md/minimize rejects bare
+        histidines, so every histidine needs a ``minimization.settings.residue_states``
+        entry (``chain:position``, one-based in the declared sequence) before hours of
+        prediction run.
+        """
+        keys = [
+            f"{chain_id}:{position}"
+            for chain in self.protein_chains
+            for chain_id in chain.chain_ids
+            for position, residue in enumerate(chain.sequence, start=1)
+            if residue == "H"
+        ]
+        states = self.minimization.settings.residue_states
+        missing = [key for key in keys if key not in states]
+        if missing:
+            raise ValueError(
+                "minimization needs an explicit state (HID, HIE or HIP) for every histidine; add "
+                f"minimization.settings.residue_states entries for {', '.join(missing)} "
+                "or set minimization.enabled: false"
+            )
 
     def phase_runtime(self, compute: BaseModel, **overrides: Any) -> dict[str, Any]:
         """BaseConfig fields of one phase's workers (top level, then phase compute)."""
@@ -361,6 +430,10 @@ class CofoldiaConfig(BaseConfig):
                 # An empty override (inherits prediction.compute) keeps the per-engine fields visible.
                 "prediction": PredictionPhase(
                     engine_compute={"openfold3": PhaseCompute()}  # type: ignore[call-arg]
+                ).model_dump(mode="json"),
+                # The example sequence has a histidine at position 18; its state is a user decision.
+                "minimization": MinimizationPhase(
+                    settings=MinimizeSettings(residue_states={"A:18": "HIE"})  # type: ignore[call-arg]
                 ).model_dump(mode="json"),
             }
         )
