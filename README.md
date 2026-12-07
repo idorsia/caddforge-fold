@@ -10,17 +10,24 @@ Status: development pilot. Tools:
 - `fold/colabfold-search`: per-chain unpaired (and, for heteromers, paired) MSAs
   from the local databases with an immutable shared cache; writes
   `msa_manifest.json`.
-- `fold/predict`: one cofolding engine (OpenFold3 0.5.1 with OpenBind-0
-  parameters) for one receptor and every microstate of a prepared ligand library;
-  takes MSAs from explicit paths or an `msa_manifest_path`.
-- `fold/cofoldia`: campaign workflow (MSA → prediction chunks → cluster #1 →
-  GNINA → cluster #2) as a local registry coordinator over registered child jobs;
-  docked poses are mapped onto the authoritative chemistry and QC'd like cofolded
-  poses.
+- `fold/predict`: cofolding with one or more engines (`openfold3`: OpenFold3
+  0.5.1 with OpenBind-0 parameters; `boltz`: Boltz-2 from boltz-community 2.15.2;
+  `rf3`: RoseTTAFold3 from rc-foundry 1.0.0) for one receptor and every microstate
+  of a prepared ligand library; takes MSAs from explicit paths or an
+  `msa_manifest_path`, and every engine reuses the same alignments.
+- `fold/cofoldia`: campaign workflow (MSA → prediction with every engine →
+  cluster #1 → GNINA → cluster #2 → `md/minimize` of the final hypotheses) as a
+  local registry coordinator over registered child jobs. All engines run by
+  default (`engines.<engine>.enabled: false` opts out), each as
+  `prediction.gpus_per_engine` parallel GPU jobs (default 1). Docked poses are
+  mapped onto the authoritative chemistry and QC'd like cofolded poses.
+  Minimization runs one 8-CPU job per hypothesis (pocket-restrained by default),
+  keeps both coordinate sets and reports quality flags; every histidine needs an
+  explicit `minimization.settings.residue_states` entry, and the worker pack needs
+  AmberTools and ParmEd (`examples/pilot_smoke/build_worker_pack.sh`).
 
-Minimization of the hypotheses follows in a later milestone; see
-`COFOLDIA_ARCHITECTURE_PLAN.md` in the CADDForge workspace and the Fold guide in
-`caddforge-docs` (`docs/plugins/fold.md`) for configuration and outputs.
+See `COFOLDIA_ARCHITECTURE_PLAN.md` in the CADDForge workspace and the Fold guide
+in `caddforge-docs` (`docs/plugins/fold.md`) for configuration and outputs.
 
 ```bash
 caddforge show-config fold databases > databases.yaml       # once per site
@@ -30,7 +37,10 @@ caddforge run fold colabfold-search --config search.yaml     # -> msa_manifest.j
 ```
 
 Environment packs are built from `envs/colabfold-1.6.3/build.sh` (ColabFold 1.6.3
-search + MMseqs2 `20-ae60e` GPU build) and `envs/openfold3-0.5.1/build.sh`.
+search + MMseqs2 `20-ae60e` GPU build), `envs/openfold3-0.5.1/build.sh`,
+`envs/boltz-community-2.15.2/build.sh` and `envs/rf3-foundry-1.0.0/build.sh`
+(`--from-lock` reproduces the validated lock). Model parameters are catalogue
+entries of `fold/databases` (`openfold3_weights`, `boltz2_weights`, `rf3_weights`).
 
 ## Principles
 
@@ -53,7 +63,7 @@ search + MMseqs2 `20-ae60e` GPU build) and `envs/openfold3-0.5.1/build.sh`.
 
 ```bash
 caddforge show-config fold predict > predict.yaml
-# edit protein_chains, ligands_path, engines[0].env_pack_path / checkpoint_path
+# edit protein_chains, ligands_path and the engines you want (one entry per engine)
 caddforge run fold predict --config predict.yaml --backend slurm
 ```
 

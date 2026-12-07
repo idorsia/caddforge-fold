@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -126,4 +127,76 @@ def stage_verified_file(source: Path, expected_sha256: str, cache_root: Path) ->
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+    return destination
+
+
+EXTRACTION_MANIFEST = ".cadd_fold_extracted.json"
+
+
+def _tree_sizes(root: Path) -> dict[str, int]:
+    return {
+        str(path.relative_to(root)): path.stat().st_size
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.is_symlink() and path.name != EXTRACTION_MANIFEST
+    }
+
+
+def extract_verified_archive(archive: Path, archive_sha256: str, cache_root: Path) -> Path:
+    """Unpack a verified tar archive once per node into a digest-keyed directory.
+
+    Args:
+        archive: Staged archive whose digest was verified.
+        archive_sha256: That digest; it names the extraction directory.
+        cache_root: Node-local cache directory.
+
+    Returns:
+        Path: Extraction directory.
+
+    Raises:
+        InputChangedError: If the archive contains unsafe members.
+
+    Extraction goes to a private temporary directory that is renamed into place,
+    so concurrent jobs never see a partial tree; a job losing the race discards
+    its copy. Every use compares the tree with the file sizes recorded at
+    extraction and re-extracts a damaged tree. Unsafe members (absolute paths,
+    links leaving the tree, devices) are rejected by the ``data`` filter.
+    """
+    import tarfile
+
+    root = cache_root / "extracted"
+    destination = root / archive_sha256
+    manifest = destination / EXTRACTION_MANIFEST
+    if manifest.is_file():
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+        except (OSError, ValueError, KeyError):
+            recorded = None
+        if recorded is not None and _tree_sizes(destination) == recorded:
+            return destination
+        logger.warning("Extracted tree %s does not match its manifest; re-extracting %s", destination, archive)
+        damaged = root / f".{archive_sha256}.damaged.{uuid4().hex}"
+        try:
+            os.replace(destination, damaged)
+        except OSError:
+            logger.warning("Cannot move damaged tree %s aside", destination, exc_info=True)
+        shutil.rmtree(damaged, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    temporary = root / f".{archive_sha256}.{uuid4().hex}.tmp"
+    try:
+        with tarfile.open(archive) as handle:
+            try:
+                handle.extractall(temporary, filter="data")
+            except tarfile.FilterError as error:
+                raise InputChangedError(f"{archive} contains an unsafe member: {error}") from error
+        (temporary / EXTRACTION_MANIFEST).write_text(
+            json.dumps({"archive_sha256": archive_sha256, "files": _tree_sizes(temporary)}), encoding="utf-8"
+        )
+        try:
+            os.rename(temporary, destination)
+        except OSError:
+            if not (destination / EXTRACTION_MANIFEST).is_file():
+                raise
+            logger.info("Another job extracted %s first; using its tree", archive)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
     return destination

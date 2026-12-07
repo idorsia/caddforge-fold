@@ -8,7 +8,7 @@ from typing import Any, Literal
 from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ..engines.openfold3 import OpenFold3Settings
+from ..engines.registry import EngineSettings, engine_ids, example_settings
 from ..runtime import node_local_path
 from ..sequences import normalize_sequence, validate_chain_ids
 
@@ -96,7 +96,14 @@ class PredictConfig(BaseConfig):
         default_factory=list,
         description="Pocket as 'chain:position' with one-based positions in the declared sequence.",
     )
-    engines: list[OpenFold3Settings] = Field(min_length=1)
+    engines: list[EngineSettings] = Field(  # type: ignore[valid-type]
+        min_length=1,
+        description=(
+            "Engines to run, each with its own environment pack and parameters: openfold3 "
+            "(OpenBind-0), boltz (Boltz-2) and rf3 (RoseTTAFold3). List one entry to run a single "
+            "engine; entries with enabled: false are skipped."
+        ),
+    )
     msa_manifest_path: Path | None = Field(
         default=None,
         description=(
@@ -133,6 +140,15 @@ class PredictConfig(BaseConfig):
         ),
     )
 
+    @field_validator("engines", mode="before")
+    @classmethod
+    def _legacy_engine_entries(cls, value: Any) -> Any:
+        # Before several engines existed, entries without ``engine`` were OpenFold3.
+        if isinstance(value, list):
+            return [{**item, "engine": "openfold3"} if isinstance(item, dict) and "engine" not in item else item
+                    for item in value]
+        return value
+
     @model_validator(mode="after")
     def _validate(self) -> PredictConfig:
         # Workers start in the run directory; inputs must not depend on the cwd.
@@ -165,10 +181,16 @@ class PredictConfig(BaseConfig):
                 raise ValueError(f"Pocket residue {residue!r} is outside the chain sequence")
         if len(set(self.pocket_residues)) != len(self.pocket_residues):
             raise ValueError("pocket_residues must be unique")
-        engine_ids = [engine.engine for engine in self.engines]
-        if len(set(engine_ids)) != len(engine_ids):
+        engine_ids_listed = [engine.engine for engine in self.engines]
+        if len(set(engine_ids_listed)) != len(engine_ids_listed):
             raise ValueError("Each engine may be listed once")
+        if not self.enabled_engines():
+            raise ValueError("At least one engine must be enabled")
         return self
+
+    def enabled_engines(self) -> list[Any]:
+        """Engine settings that run, in configuration order."""
+        return [engine for engine in self.engines if engine.enabled]
 
     def ligand_chain_id(self) -> str:
         """First ligand chain id that does not collide with a protein chain."""
@@ -198,12 +220,7 @@ class PredictConfig(BaseConfig):
                 ],
                 "ligands_path": "ligands.sdf",
                 "pocket_residues": ["A:12", "A:15"],
-                "engines": [
-                    OpenFold3Settings(
-                        env_pack_path=Path("/path/to/envs/cadd-fold-openfold3-0.5.1.tar.gz"),
-                        checkpoint_path=Path("/path/to/weights/of3-ob-2025-06-30-174k.pt"),
-                    ).model_dump(mode="json")
-                ],
+                "engines": [example_settings(engine_id) for engine_id in engine_ids()],
             }
         )
         return example

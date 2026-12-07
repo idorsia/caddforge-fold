@@ -34,7 +34,7 @@ from pydantic import (
 )
 
 from ..colabfold.config import DatabaseSelection, SearchDatabases, SearchSettings
-from ..engines.openfold3 import OpenFold3Settings
+from ..engines.registry import ENGINES, engine_ids, example_settings
 from ..predict.config import ProteinChain, QCOptions, parse_pocket_residue
 from ..runtime import node_local_path
 
@@ -127,6 +127,59 @@ def _default_cluster_settings() -> BaseModel:
     return ClusterSettings(representative={"prefer": [{"column": "qc_class", "values": ["plausible", "repairable"]}]})
 
 
+class _EnginesBase(BaseModel):
+    """Ensemble members; every registered engine is enabled unless opted out."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _complete(cls, value: Any) -> Any:
+        """Default every engine to enabled; accept the earlier list form.
+
+        A mapping names engines by id; omitted engines use their defaults and are
+        therefore enabled (their pack and parameter paths are then required).
+        A list (the earlier form) runs exactly the listed engines, so persisted
+        configurations of existing campaigns keep their meaning on resume.
+        """
+        if value is None:
+            value = {}
+        if isinstance(value, list):
+            listed: dict[str, Any] = {}
+            for item in value:
+                engine = item.get("engine") if isinstance(item, dict) else getattr(item, "engine", None)
+                if engine not in ENGINES:
+                    raise ValueError(f"Unknown engine {engine!r}; registered: {', '.join(engine_ids())}")
+                if engine in listed:
+                    raise ValueError(f"Engine {engine} is listed twice")
+                listed[engine] = item
+            return {engine: listed.get(engine, {"enabled": False}) for engine in engine_ids()}
+        if not isinstance(value, dict):
+            return value
+        completed = dict(value)
+        for engine in engine_ids():
+            entry = completed.setdefault(engine, {})
+            declared = entry.get("engine") if isinstance(entry, dict) else getattr(entry, "engine", engine)
+            if declared not in (None, engine):
+                raise ValueError(f"engines.{engine} declares engine {declared!r}")
+        return completed
+
+    def enabled(self) -> list[Any]:
+        """Enabled engine settings in ensemble order."""
+        return [getattr(self, engine) for engine in engine_ids() if getattr(self, engine).enabled]
+
+
+#: ``engines`` block: one entry per registered engine (openfold3, boltz, rf3).
+CofoldiaEngines = create_model(
+    "CofoldiaEngines",
+    __base__=_EnginesBase,
+    **{
+        engine: (settings_cls, Field(description=f"{engine} settings; set enabled: false to opt out."))
+        for engine, (settings_cls, _) in ENGINES.items()
+    },
+)
+
+
 class OrchestrationSettings(BaseModel):
     """The Cofoldia coordinator (always local; it submits and monitors phases)."""
 
@@ -189,17 +242,27 @@ class MSAPhase(BaseModel):
 
 
 class PredictionPhase(BaseModel):
-    """fold/predict jobs: one per engine and chunk (one model load per job)."""
+    """fold/predict jobs: ``gpus_per_engine`` parallel GPU jobs per engine."""
 
     model_config = ConfigDict(extra="forbid")
 
+    gpus_per_engine: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Parallel prediction jobs (one GPU each) per engine. The library is split into this many "
+            "balanced groups (microstates of one ligand stay together), so the ensemble uses up to "
+            "gpus_per_engine x enabled engines GPUs at once. Every job pays the engine start-up "
+            "(environment, parameters, model load: minutes), so 1 wastes the least GPU time and larger "
+            "values shorten large campaigns when idle GPUs are available. Never more jobs than ligands."
+        ),
+    )
     chunk_size: int = Field(
         default=50,
         ge=1,
         description=(
-            "Microstates per prediction job (microstates of one ligand stay together). Every job pays "
-            "the engine's fixed start-up (environment, checkpoint, model load), so very small chunks "
-            "spend most GPU time on start-up; size chunks to the GPUs available."
+            "Microstates per downstream chunk (microstates of one ligand stay together). Each chunk gets "
+            "its own clustering and docking phase graphs; independent of the prediction jobs."
         ),
     )
     qc: QCOptions = Field(default_factory=QCOptions)
@@ -212,7 +275,10 @@ class PredictionPhase(BaseModel):
             "fields; non-empty sbatch_options replace prediction.compute.sbatch_options."
         ),
     )
-    max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent prediction array tasks per engine.")
+    max_concurrent: int | None = Field(
+        default=None, ge=1,
+        description="Concurrent prediction array tasks per engine; at most gpus_per_engine run in any case.",
+    )
 
     def engine_profile(self, engine: str) -> BaseModel:
         """Effective compute of one engine's prediction jobs."""
@@ -295,7 +361,14 @@ class CofoldiaConfig(BaseConfig):
     pocket_residues: list[str] = Field(
         default_factory=list, description="Pocket as 'chain:position' (one-based in the declared sequence)."
     )
-    engines: list[OpenFold3Settings] = Field(min_length=1)
+    engines: CofoldiaEngines = Field(  # type: ignore[valid-type]
+        default_factory=dict,
+        validate_default=True,
+        description=(
+            "Ensemble engines. All registered engines (openfold3, boltz, rf3) run by default; each needs "
+            "its env_pack_path and parameters, or enabled: false to opt out."
+        ),
+    )
     environment_cache_dir: Path | None = Field(
         default=None, description="Node-local cache for engine and ColabFold environment packs."
     )
@@ -320,12 +393,13 @@ class CofoldiaConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate(self) -> CofoldiaConfig:
-        engine_names = [engine.engine for engine in self.engines]
-        if len(set(engine_names)) != len(engine_names):
-            raise ValueError("Engine names must be unique (each engine runs as its own prediction jobs)")
-        unknown = sorted(set(self.prediction.engine_compute) - set(engine_names))
+        enabled = self.engines.enabled()
+        if not enabled:
+            raise ValueError("At least one engine must be enabled")
+        engine_names = [engine.engine for engine in enabled]
+        unknown = sorted(set(self.prediction.engine_compute) - set(engine_ids()))
         if unknown:
-            raise ValueError(f"prediction.engine_compute names unconfigured engines: {', '.join(unknown)}")
+            raise ValueError(f"prediction.engine_compute names unknown engines: {', '.join(unknown)}")
         chain_ids = [chain_id for chain in self.protein_chains for chain_id in chain.chain_ids]
         if len(set(chain_ids)) != len(chain_ids):
             raise ValueError("Protein chain ids must be unique")
@@ -335,8 +409,8 @@ class CofoldiaConfig(BaseConfig):
             if chain_id not in lengths or not 1 <= position <= lengths[chain_id]:
                 raise ValueError(f"Pocket residue {residue!r} is outside the declared chains")
         for name, compute, cpu_only in (
-            *((f"prediction.engine_compute[{engine.engine}]", self.prediction.engine_profile(engine.engine), False)
-              for engine in self.engines),
+            *((f"prediction.engine_compute[{name}]", self.prediction.engine_profile(name), False)
+              for name in engine_names),
             ("msa", self.msa.compute, True),
             ("clustering_pre_docking", self.clustering_pre_docking.compute, True),
             ("clustering_post_docking", self.clustering_post_docking.compute, True),
@@ -411,12 +485,7 @@ class CofoldiaConfig(BaseConfig):
                 ],
                 "ligands_path": "ligands.sdf",
                 "pocket_residues": ["A:12", "A:15"],
-                "engines": [
-                    OpenFold3Settings(
-                        env_pack_path=Path("/path/to/envs/cadd-fold-openfold3-0.5.1.tar.gz"),
-                        checkpoint_path=Path("/path/to/weights/of3-ob-2025-06-30-174k.pt"),
-                    ).model_dump(mode="json")
-                ],
+                "engines": {engine: example_settings(engine) for engine in engine_ids()},
                 "msa": MSAPhase(
                     on_missing="search",
                     databases_dir=Path("/path/to/colabfold/databases"),
@@ -427,9 +496,9 @@ class CofoldiaConfig(BaseConfig):
                         environmental=DatabaseSelection(name="colabfold_envdb"),
                     ),
                 ).model_dump(mode="json"),
-                # An empty override (inherits prediction.compute) keeps the per-engine fields visible.
+                # Empty overrides (inherit prediction.compute) keep the per-engine fields visible.
                 "prediction": PredictionPhase(
-                    engine_compute={"openfold3": PhaseCompute()}  # type: ignore[call-arg]
+                    engine_compute={engine: PhaseCompute() for engine in engine_ids()}  # type: ignore[call-arg]
                 ).model_dump(mode="json"),
                 # The example sequence has a histidine at position 18; its state is a user decision.
                 "minimization": MinimizationPhase(

@@ -163,6 +163,7 @@ class CofoldiaWorkflow(Workflow):
             raise ValueError("A Cofoldia campaign already exists in run_directory; resume it or choose a fresh one")
         root.mkdir(parents=True, exist_ok=True)
         chunks = self._write_chunks(root, microstates)
+        prediction_groups = self._write_prediction_groups(root, microstates)
         state = {
             "version": STATE_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -173,6 +174,7 @@ class CofoldiaWorkflow(Workflow):
                 for m in microstates
             ],
             "chunks": chunks,
+            "prediction_groups": prediction_groups,
             "phases": {},
         }
         atomic_write_json(root / STATE_FILE, state)
@@ -187,6 +189,7 @@ class CofoldiaWorkflow(Workflow):
                 "job_kind": "cofoldia",
                 "microstates": len(microstates),
                 "chunks": len(chunks),
+                "prediction_jobs_per_engine": len(prediction_groups),
                 "worker_backend": self.config.backend,
                 "child_job_ids": [],
                 "child_run_directories": {},
@@ -245,7 +248,6 @@ class CofoldiaWorkflow(Workflow):
 
     def _write_chunks(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
         """Chunk by ligand (microstates of one ligand stay together) and retain inputs."""
-        records = list(iter_sdf_records(self.config.ligands_path))
         by_ligand: dict[str, list[Microstate]] = {}
         for microstate in microstates:
             by_ligand.setdefault(microstate.ligand_id, []).append(microstate)
@@ -254,20 +256,58 @@ class CofoldiaWorkflow(Workflow):
             if groups[-1] and len(groups[-1]) + len(members) > self.config.prediction.chunk_size:
                 groups.append([])
             groups[-1].extend(members)
-        chunks = []
+        records = list(iter_sdf_records(self.config.ligands_path))
         inputs = root / "inputs"
-        for index, members in enumerate(groups):
-            path = inputs / "chunks" / f"chunk_{index:04d}.sdf"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("".join(_terminated(records[m.record_index - 1]) for m in members), encoding="utf-8")
-            reloaded = [m.microstate_id for m in load_microstates(path, id_property=self.config.ligand_id_property)]
-            if reloaded != [m.microstate_id for m in members]:
-                raise ValueError(f"Chunking changed microstate identifiers in {path}")
+        for members in groups:
             for member in members:
                 single = inputs / "microstates" / f"{safe_identifier(member.microstate_id)}.sdf"
                 single.parent.mkdir(parents=True, exist_ok=True)
                 single.write_text(_terminated(records[member.record_index - 1]), encoding="utf-8")
-            chunks.append(
+        return self._retain_groups(inputs / "chunks", "chunk", groups, records)
+
+    def _write_prediction_groups(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
+        """Split the library into ``gpus_per_engine`` balanced, ligand-preserving groups.
+
+        Groups are contiguous in library order and balanced by microstate count;
+        there are never more groups than ligands.
+        """
+        by_ligand: dict[str, list[Microstate]] = {}
+        for microstate in microstates:
+            by_ligand.setdefault(microstate.ligand_id, []).append(microstate)
+        ligands = list(by_ligand.values())
+        count = min(self.config.prediction.gpus_per_engine, len(ligands))
+        groups: list[list[Microstate]] = []
+        remaining = len(microstates)
+        position = 0
+        for group in range(count):
+            target = remaining / (count - group)
+            members: list[Microstate] = []
+            # Leave at least one ligand for every later group.
+            while position < len(ligands) - (count - group - 1) and (not members or len(members) < target):
+                members.extend(ligands[position])
+                position += 1
+            remaining -= len(members)
+            groups.append(members)
+        records = list(iter_sdf_records(self.config.ligands_path))
+        return self._retain_groups(root / "inputs" / "prediction", "group", groups, records)
+
+    def _retain_groups(
+        self, directory: Path, prefix: str, groups: list[list[Microstate]], records: list[str]
+    ) -> list[dict[str, Any]]:
+        """Write one SDF per group and verify that identifiers survive the split.
+
+        Microstate identifiers depend on every record of a ligand being present,
+        which holds because groups never split a ligand.
+        """
+        retained = []
+        for index, members in enumerate(groups):
+            path = directory / f"{prefix}_{index:04d}.sdf"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(_terminated(records[m.record_index - 1]) for m in members), encoding="utf-8")
+            reloaded = [m.microstate_id for m in load_microstates(path, id_property=self.config.ligand_id_property)]
+            if reloaded != [m.microstate_id for m in members]:
+                raise ValueError(f"Splitting changed microstate identifiers in {path}")
+            retained.append(
                 {
                     "index": index,
                     "ligands_path": str(path),
@@ -275,7 +315,7 @@ class CofoldiaWorkflow(Workflow):
                     "microstates": [m.microstate_id for m in members],
                 }
             )
-        return chunks
+        return retained
 
     def submit_prepared_job(self, job: Job, **_options: Any) -> Job:
         """Always run the coordinator locally and detached (``orchestration.backend: local``)."""
@@ -328,9 +368,16 @@ class CofoldiaWorkflow(Workflow):
             return Result(job.id, self.tool_name, JobStatus.CANCELLED, metrics={"error": str(error)})
 
     def _verify_inputs(self) -> None:
-        for chunk in self.state["chunks"]:
-            if file_sha256(Path(chunk["ligands_path"])) != chunk["sha256"]:
-                raise CofoldiaError(f"Retained ligand chunk {chunk['ligands_path']} changed after review")
+        for group in [*self.state["chunks"], *self.state.get("prediction_groups", [])]:
+            if file_sha256(Path(group["ligands_path"])) != group["sha256"]:
+                raise CofoldiaError(f"Retained ligand file {group['ligands_path']} changed after review")
+
+    def _prediction_groups(self) -> list[dict[str, Any]]:
+        """Prediction jobs per engine; campaigns planned before GPU groups used their chunks."""
+        groups = self.state.get("prediction_groups")
+        if groups is None:
+            return [{**chunk, "key": f"chunk_{chunk['index']:04d}"} for chunk in self.state["chunks"]]
+        return [{**group, "key": f"group_{group['index']:04d}"} for group in groups]
 
     # ------------------------------------------------------------------ phases
     def _msa_phase(self, failures: dict[str, str]) -> Path | None:
@@ -392,14 +439,17 @@ class CofoldiaWorkflow(Workflow):
         parents: dict[str, Job] = {}
         # One phase per engine: engines need their own environment, model load and
         # (possibly) GPU profile, and core submits a phase's array with one profile.
-        for engine in self.config.engines:
+        # Within a phase, each child is one GPU job over one prediction group
+        # (prediction.gpus_per_engine groups, one model start-up each).
+        groups = self._prediction_groups()
+        for engine in self.config.engines.enabled():
             compute = prediction.engine_profile(engine.engine)
             specs = []
-            for chunk in self.state["chunks"]:
+            for group in groups:
                 config = PredictConfig.model_validate(
                     {
                         "protein_chains": [c.model_dump(mode="json") for c in self.config.protein_chains],
-                        "ligands_path": chunk["ligands_path"],
+                        "ligands_path": group["ligands_path"],
                         "ligand_id_property": self.config.ligand_id_property,
                         "pocket_residues": list(self.config.pocket_residues),
                         "engines": [engine.model_dump(mode="json")],
@@ -409,13 +459,14 @@ class CofoldiaWorkflow(Workflow):
                         "environment_cache_dir": self.config.environment_cache_dir,
                         "keep_engine_outputs": prediction.keep_engine_outputs,
                         "allow_partial_ensemble": self.config.campaign.allow_partial_ensemble,
-                        # Fatal-QC-only chunks are scientific outcomes, not work to retry.
+                        # Fatal-QC-only jobs are scientific outcomes, not work to retry.
                         "fail_without_usable_pose": False,
                         **self.config.phase_runtime(compute),
                     }
                 )
-                specs.append(ChildSpec(f"chunk_{chunk['index']:04d}", "fold/predict", config,
-                                       {"chunk": chunk["index"], "engine": engine.engine}))
+                specs.append(ChildSpec(group["key"], "fold/predict", config,
+                                       {"group": group["index"], "engine": engine.engine,
+                                        "microstates": list(group["microstates"])}))
             parents[engine.engine] = self._phase(_predict_phase_name(engine.engine), specs, collect_children,
                                                  compute, max_concurrent=prediction.max_concurrent)
         self._wait(list(parents.values()))
@@ -424,39 +475,47 @@ class CofoldiaWorkflow(Workflow):
     def _prediction_outcomes(self, records: dict[str, dict[str, Any]], failures: dict[str, str]) -> list[dict[str, Any]]:
         """Per chunk: usable manifests of every engine and executed microstates (Case A coverage).
 
-        A microstate is executed only if every engine executed it (each engine's
-        ``allow_partial_ensemble`` rule applies to its own members).
+        A microstate is executed only if every enabled engine executed it (each
+        engine's ``allow_partial_ensemble`` rule applies to its own members).
+        Prediction jobs are matched to microstates through their recorded
+        metadata. A job covering microstates of several chunks contributes a
+        filtered view of its manifest to each chunk, so downstream phases only see
+        their own microstates.
         """
-        outcomes = []
-        per_engine = {}
+        by_engine: dict[str, dict[str, tuple[str, dict[str, Any], str | None]]] = {}
         for engine, record in records.items():
             entry = self.state["phases"][_predict_phase_name(engine)]
-            per_engine[engine] = (
-                {child["key"]: child for child in record["children"]},
-                {item["key"]: item["error"] for item in entry.get("preparation_failures", [])},
-            )
+            results = {child["key"]: child for child in record["children"]}
+            owners: dict[str, tuple[str, dict[str, Any], str | None]] = {}
+            planned = [(item, results.get(item["key"], {}), None) for item in entry["children"]]
+            planned += [(item, {}, item["error"]) for item in entry.get("preparation_failures", [])]
+            for item, child, error in planned:
+                for microstate_id in self._job_microstates(item):
+                    owners[microstate_id] = (item["key"], child, error)
+            by_engine[engine] = owners
+        outcomes = []
         for chunk in self.state["chunks"]:
-            key = f"chunk_{chunk['index']:04d}"
+            members = set(chunk["microstates"])
             usable_manifests: list[str] = []
-            for engine, (by_key, failed_preparation) in per_engine.items():
-                child = by_key.get(key, {})
-                paths = child.get("paths", {})
-                microstates_csv = paths.get("microstates")
-                executed: dict[str, bool] = {}
-                if microstates_csv and Path(microstates_csv).is_file():
-                    with Path(microstates_csv).open(newline="", encoding="utf-8") as handle:
-                        for row in csv.DictReader(handle):
-                            ok = row["execution_complete"] in {"1", "True", "true"} or (
-                                self.config.campaign.allow_partial_ensemble and int(row["produced_members"] or 0) > 0
-                            )
-                            executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
-                reason = failed_preparation.get(key) or child.get("error") or "prediction chunk produced no result"
+            for engine, owners in by_engine.items():
+                jobs: dict[str, dict[str, Any]] = {}
                 for microstate_id in chunk["microstates"]:
+                    if microstate_id not in owners:
+                        failures.setdefault(microstate_id, f"prediction ({engine}): no prediction job was planned")
+                        continue
+                    key, child, error = owners[microstate_id]
+                    jobs[key] = child
+                    executed = self._executed_microstates(child.get("paths", {}).get("microstates"))
                     if not executed.get(microstate_id, False):
+                        reason = error or child.get("error") or "prediction job produced no result"
                         failures.setdefault(microstate_id, f"prediction ({engine}): {reason}")
-                usable = paths.get("usable_pose_manifest")
-                if usable and _has_rows(Path(usable)):
-                    usable_manifests.append(usable)
+                for key, child in jobs.items():
+                    usable = child.get("paths", {}).get("usable_pose_manifest")
+                    if not usable or not _has_rows(Path(usable)):
+                        continue
+                    view = self._chunk_view(Path(usable), members, engine, key, chunk["index"])
+                    if view is not None:
+                        usable_manifests.append(str(view))
             outcomes.append(
                 {
                     "index": chunk["index"],
@@ -466,6 +525,58 @@ class CofoldiaWorkflow(Workflow):
                 }
             )
         return outcomes
+
+    def _job_microstates(self, item: dict[str, Any]) -> list[str]:
+        """Microstates one prediction job covers (earlier campaigns record only the chunk)."""
+        metadata = item.get("metadata", {})
+        if metadata.get("microstates"):
+            return list(metadata["microstates"])
+        chunk = next((c for c in self.state["chunks"] if c["index"] == metadata.get("chunk")), None)
+        return list(chunk["microstates"]) if chunk else []
+
+    def _chunk_view(self, manifest: Path, members: set[str], engine: str, key: str, chunk: int) -> Path | None:
+        """The manifest itself, or a view restricted to one chunk's microstates.
+
+        The view lives in the coordinator's directory with absolute paths, so it
+        references the committed prediction files without copying them. Its
+        content changes whenever the source manifest changes, which supersedes
+        downstream phases planned from an earlier prediction.
+        """
+        rows = _rows(manifest)
+        selected = [row for row in rows if row.get("microstate_id") in members]
+        if not selected:
+            return None
+        if len(selected) == len(rows):
+            return manifest
+        from ..manifest import PATH_COLUMNS as MANIFEST_PATH_COLUMNS
+
+        for row in selected:
+            for column in MANIFEST_PATH_COLUMNS:
+                if row.get(column):
+                    row[column] = str(_resolve(manifest, row[column]))
+        assert self.root is not None
+        view = self.root / "views" / f"{safe_identifier(engine)}__{key}__chunk_{chunk:04d}.csv"
+        view.parent.mkdir(parents=True, exist_ok=True)
+        columns = tuple(rows[0].keys())
+        content = _csv_text(columns, selected)
+        if not view.is_file() or view.read_text(encoding="utf-8") != content:
+            temporary = view.with_name(f".{view.name}.pending")
+            temporary.write_text(content, encoding="utf-8")
+            temporary.replace(view)
+        return view
+
+    def _executed_microstates(self, microstates_csv: str | None) -> dict[str, bool]:
+        """Execution completeness per microstate from one prediction job's microstates.csv."""
+        executed: dict[str, bool] = {}
+        if not microstates_csv or not Path(microstates_csv).is_file():
+            return executed
+        with Path(microstates_csv).open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                ok = row["execution_complete"] in {"1", "True", "true"} or (
+                    self.config.campaign.allow_partial_ensemble and int(row["produced_members"] or 0) > 0
+                )
+                executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
+        return executed
 
     def _cluster_phase(
         self,
@@ -1044,6 +1155,17 @@ def _rows(path: Path) -> list[dict[str, str]]:
 def _resolve(manifest: Path, value: str) -> Path:
     path = Path(value)
     return path if path.is_absolute() else (Path(manifest).parent / path).resolve()
+
+
+def _csv_text(columns: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
+    import io
+
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=list(columns), extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({column: "" if row.get(column) is None else row.get(column) for column in columns})
+    return buffer.getvalue()
 
 
 def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]]) -> None:

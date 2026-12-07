@@ -370,7 +370,7 @@ def test_staged_alignments_keep_their_own_bytes(tmp_path, predict_inputs):
     )
     microstate = load_microstates(predict_inputs["ligands"])[0]
     settings = OpenFold3Settings(env_pack_path=predict_inputs["pack"], checkpoint_path=predict_inputs["checkpoint"])
-    engine = OpenFold3Engine(settings, checkpoint_path=predict_inputs["checkpoint"], checkpoint_sha256="0" * 64)
+    engine = OpenFold3Engine(settings, {"checkpoint": predict_inputs["checkpoint"]}, {"checkpoint": "0" * 64})
     query_json = engine.write_inputs([ComplexRequest("q1", microstate, chains, "L")], tmp_path / "inputs")
     entries = json.loads(query_json.read_text())["queries"]["q1"]["chains"][:2]
     for entry, unpaired, paired in ((entries[0], first, paired_a), (entries[1], second, paired_b)):

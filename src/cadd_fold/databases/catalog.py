@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 COLABFOLD_BASE_URL = "https://opendata.mmseqs.org/colabfold"
+_BOLTZ_BASE_URL = (
+    "https://huggingface.co/boltz-community/boltz-2/resolve/6fdef46d763fee7fbb83ca5501ccceff43b85607"
+)
 
 Recipe = Literal["mmseqs_prebuilt", "mmseqs_fasta", "file"]
 Role = Literal["uniref", "environmental", "templates", "weights"]
@@ -202,6 +205,81 @@ CATALOG: tuple[CatalogEntry, ...] = (
         licence="See the OpenFold3 parameter licence (review before use)",
         sources=("OpenFold3 OpenBind-0 parameters",),
         notes="Model parameters for fold/predict (checkpoint_path).",
+    ),
+    CatalogEntry(
+        name="boltz2_weights",
+        version="hf-6fdef46d",
+        role="weights",
+        recipe="file",
+        archives=(
+            # Pinned Hugging Face revision; digests are the published LFS SHA-256 values.
+            Archive(
+                filename="boltz2_conf.ckpt",
+                url=f"{_BOLTZ_BASE_URL}/boltz2_conf.ckpt",
+                size_bytes=2_286_561_469,
+                sha256="090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
+            ),
+            Archive(
+                filename="boltz2_aff.ckpt",
+                url=f"{_BOLTZ_BASE_URL}/boltz2_aff.ckpt",
+                size_bytes=2_062_139_170,
+                sha256="dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd2ca9e",
+            ),
+            Archive(
+                filename="mols.tar",
+                url=f"{_BOLTZ_BASE_URL}/mols.tar",
+                size_bytes=1_855_662_080,
+                sha256="39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7",
+            ),
+        ),
+        db_name="boltz2_conf.ckpt",
+        gpu_compatible=False,
+        published="2025-06-06",
+        licence="MIT (boltz-community/boltz-2 model card); review before use",
+        sources=("Boltz-2 structure, affinity and CCD molecule files (boltz-community Hugging Face mirror)",),
+        notes=(
+            "Boltz engine assets for fold/predict: checkpoint_path (boltz2_conf.ckpt), "
+            "affinity_checkpoint_path (boltz2_aff.ckpt) and mols_archive_path (mols.tar)."
+        ),
+    ),
+    CatalogEntry(
+        name="rf3_weights",
+        version="rf3-foundry-01-24-latest",
+        role="weights",
+        recipe="file",
+        archives=(
+            Archive(
+                filename="rf3_foundry_01_24_latest_remapped.ckpt",
+                url="https://files.ipd.uw.edu/pub/rf3/rf3_foundry_01_24_latest_remapped.ckpt",
+                size_bytes=3_038_876_446,
+            ),
+        ),
+        db_name="rf3_foundry_01_24_latest_remapped.ckpt",
+        gpu_compatible=False,
+        published="2025-12-03",
+        licence="BSD-3-Clause (rc-foundry LICENSE.md covers code and weights); review before use",
+        sources=("RoseTTAFold3 'latest' parameters, training cutoff 2024-01 (Institute for Protein Design)",),
+        notes="RF3 engine checkpoint_path. Upstream publishes no digest; SHA-256 is computed on download.",
+    ),
+    CatalogEntry(
+        name="rf3_weights",
+        version="rf3-foundry-09-21-preprint",
+        role="weights",
+        recipe="file",
+        archives=(
+            Archive(
+                filename="rf3_foundry_09_21_preprint_remapped.ckpt",
+                url="https://files.ipd.uw.edu/pub/rf3/rf3_foundry_09_21_preprint_remapped.ckpt",
+                size_bytes=3_039_286_562,
+            ),
+        ),
+        db_name="rf3_foundry_09_21_preprint_remapped.ckpt",
+        gpu_compatible=False,
+        published="2025-12-03",
+        licence="BSD-3-Clause (rc-foundry LICENSE.md covers code and weights); review before use",
+        sources=("RoseTTAFold3 benchmark parameters, training cutoff 2021-09 (Institute for Protein Design)",),
+        notes="For benchmarks against models with a 2021-09 cutoff; not the default.",
+        deprecated=True,
     ),
 )
 

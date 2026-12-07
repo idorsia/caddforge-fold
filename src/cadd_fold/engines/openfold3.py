@@ -1,10 +1,11 @@
 """OpenFold3 / OpenBind-0 adapter.
 
 Targets the ``run_openfold predict`` CLI of OpenFold3 0.5.1. All requests of one
-job are written as queries of a single query JSON, so the model is loaded once.
-MSAs are supplied as precomputed ColabFold-style files named ``colabfold_main``
-(unpaired) and ``colabfold_paired`` (paired), which OpenFold3 0.5.1 selects by
-default. The MSA server and template search are always disabled.
+job are written as queries of a single query JSON, and all seeds run in the same
+process, so the model is loaded once. MSAs are supplied as precomputed
+ColabFold-style files named ``colabfold_main`` (unpaired) and
+``colabfold_paired`` (paired), which OpenFold3 0.5.1 selects by default. The
+MSA server and template search are always disabled.
 
 Reference: https://openfold-3.readthedocs.io/en/latest/input_format_reference.html
 """
@@ -12,43 +13,37 @@ Reference: https://openfold-3.readthedocs.io/en/latest/input_format_reference.ht
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from caddforge.core.env_cache import PackedEnvironment
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field, field_validator
 
-from ..msa import StagedMSA, stage_a3m
-from .base import ComplexRequest, EngineError, RawPrediction
+from .base import (
+    BaseEngine,
+    ComplexRequest,
+    EngineAsset,
+    EngineCapabilities,
+    EngineInvocation,
+    RawPrediction,
+    ranked_prediction,
+    read_confidence,
+)
+from .settings import EngineSettingsBase
 
 RANKING_METRIC = "sample_ranking_score"
 
 
-class OpenFold3Settings(BaseModel):
+class OpenFold3Settings(EngineSettingsBase):
     """OpenFold3 engine settings (OpenBind-0 parameters by default)."""
 
-    model_config = ConfigDict(extra="forbid")
-
     engine: Literal["openfold3"] = "openfold3"
-    env_pack_path: Path = Field(
-        description="conda-pack archive of the OpenFold3 environment, with a `.sha256` sidecar.",
-        examples=["/path/to/envs/cadd-fold-openfold3-0.5.1.tar.gz"],
-    )
-    checkpoint_path: Path = Field(
+    checkpoint_path: Path | None = Field(
+        default=None,
         description="Model parameters, for example of3-ob-2025-06-30-174k.pt (OpenBind-0).",
         examples=["/path/to/weights/of3-ob-2025-06-30-174k.pt"],
-    )
-    checkpoint_sha256: str | None = Field(
-        default=None,
-        description="Expected SHA-256 of the checkpoint; the computed digest is always recorded.",
-    )
-    seeds: list[int] = Field(
-        default_factory=lambda: [42, 43],
-        min_length=1,
-        description="Model seeds; each seed runs the trunk once and yields diffusion_samples poses.",
     )
     diffusion_samples: int = Field(default=5, ge=1, description="Diffusion samples per seed.")
     use_pocket_constraint: bool = Field(
@@ -67,23 +62,6 @@ class OpenFold3Settings(BaseModel):
         description="Advanced: deep-merged into the generated runner.yml last.",
     )
 
-    @field_validator("checkpoint_sha256")
-    @classmethod
-    def _digest(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip().lower()
-        if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
-            raise ValueError("checkpoint_sha256 must be a 64-character hexadecimal SHA-256")
-        return value
-
-    @field_validator("seeds")
-    @classmethod
-    def _unique_seeds(cls, value: list[int]) -> list[int]:
-        if len(set(value)) != len(value):
-            raise ValueError("seeds must be unique")
-        return value
-
     @field_validator("runner_overrides")
     @classmethod
     def _owned_settings(cls, value: dict[str, Any]) -> dict[str, Any]:
@@ -97,10 +75,14 @@ class OpenFold3Settings(BaseModel):
                 raise ValueError(f"runner_overrides must not set {section}.{key}; it is controlled by {owner}")
         return value
 
-    @field_validator("env_pack_path", "checkpoint_path")
-    @classmethod
-    def _absolute(cls, value: Path) -> Path:
-        return Path(value).expanduser().resolve()
+    def samples_per_seed(self) -> int:
+        """Diffusion samples per seed."""
+        return self.diffusion_samples
+
+    def assets(self) -> tuple[EngineAsset, ...]:
+        """The checkpoint."""
+        assert self.checkpoint_path is not None
+        return (EngineAsset("checkpoint", self.checkpoint_path, self.checkpoint_sha256),)
 
 
 def _deep_merge(target: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
@@ -112,33 +94,32 @@ def _deep_merge(target: dict[str, Any], update: dict[str, Any]) -> dict[str, Any
     return target
 
 
-class OpenFold3Engine:
+class OpenFold3Engine(BaseEngine):
     """Adapter for OpenFold3 0.5.1."""
 
     engine_id = "openfold3"
+    distribution = "openfold3"
     supported_versions = frozenset({"0.5.1"})
 
-    def __init__(self, settings: OpenFold3Settings, *, checkpoint_path: Path, checkpoint_sha256: str):
+    def __init__(self, settings: OpenFold3Settings, assets: dict[str, Path], digests: dict[str, str]):
         """Bind settings to the verified, staged checkpoint the engine will read.
 
         Args:
             settings: Engine settings.
-            checkpoint_path: Staged checkpoint whose digest was verified.
-            checkpoint_sha256: Verified digest of ``checkpoint_path``.
+            assets: Verified asset paths (``checkpoint``).
+            digests: Verified asset digests.
         """
+        super().__init__(assets, digests)
         self.settings = settings
-        self.checkpoint_path = Path(checkpoint_path)
-        self.checkpoint_sha256 = checkpoint_sha256
-        self.staged_msas: list[StagedMSA] = []
-        self._staged_by_input: dict[tuple[str, Path, str | None], StagedMSA] = {}
 
-    def version_command(self, environment: PackedEnvironment) -> list[str]:
-        """Print the installed openfold3 distribution version."""
-        return [
-            str(environment.python),
-            "-c",
-            "import importlib.metadata as m; print(m.version('openfold3'))",
-        ]
+    @property
+    def checkpoint_path(self) -> Path:
+        """Staged checkpoint."""
+        return self.assets["checkpoint"]
+
+    def capabilities(self) -> EngineCapabilities:
+        """Pocket constraints and precomputed paired MSAs; all seeds in one process."""
+        return EngineCapabilities(pocket_constraint=True, paired_msa=True, seeds_per_invocation=None)
 
     def runner_settings(self) -> dict[str, Any]:
         """Generated runner.yml content."""
@@ -156,17 +137,6 @@ class OpenFold3Engine:
                 "settings": {"memory": {"eval": {"use_cueq_triangle_kernels": True}}}
             }
         return _deep_merge(runner, self.settings.runner_overrides)
-
-    def _stage(self, source: Path, expected: str | None, root: Path, role: str, name: str) -> Path:
-        """Stage one alignment under its own role and source-content identity."""
-        key = (role, Path(source), expected)
-        if key in self._staged_by_input:
-            return self._staged_by_input[key].destination
-        digest = expected or hashlib.sha256(Path(source).read_bytes()).hexdigest()
-        staged = stage_a3m(source, root / role / digest[:16] / name, expected_sha256=digest)
-        self._staged_by_input[key] = staged
-        self.staged_msas.append(staged)
-        return staged.destination
 
     def write_inputs(self, requests: list[ComplexRequest], directory: Path) -> Path:
         """Write query JSON, runner.yml and engine-named MSA files.
@@ -187,11 +157,13 @@ class OpenFold3Engine:
                 }
                 if request.use_msas and chain.unpaired_msa is not None:
                     entry["main_msa_file_paths"] = str(
-                        self._stage(chain.unpaired_msa, chain.unpaired_msa_sha256, msa_root, "unpaired", "colabfold_main.a3m")
+                        self.stage_alignment(chain.unpaired_msa, chain.unpaired_msa_sha256, msa_root, "unpaired",
+                                             "colabfold_main.a3m")
                     )
                 if request.use_msas and chain.paired_msa is not None:
                     entry["paired_msa_file_paths"] = str(
-                        self._stage(chain.paired_msa, chain.paired_msa_sha256, msa_root, "paired", "colabfold_paired.a3m")
+                        self.stage_alignment(chain.paired_msa, chain.paired_msa_sha256, msa_root, "paired",
+                                             "colabfold_paired.a3m")
                     )
                 chains.append(entry)
             chains.append(
@@ -218,12 +190,9 @@ class OpenFold3Engine:
         return query_json
 
     def command(self, environment: PackedEnvironment, inputs: Path, output_dir: Path) -> list[str]:
-        """One ``run_openfold predict`` invocation for all queries."""
-        executable = environment.bin_dir / "run_openfold"
-        if not executable.exists():
-            raise EngineError(f"OpenFold3 environment {environment.pack_path} has no run_openfold")
+        """One ``run_openfold predict`` invocation for all queries and seeds."""
         return [
-            str(executable),
+            str(self.executable(environment, "run_openfold")),
             "predict",
             "--query_json",
             str(inputs),
@@ -243,6 +212,11 @@ class OpenFold3Engine:
             str(output_dir),
         ]
 
+    def invocations(self, environment: PackedEnvironment, inputs: Path, output_dir: Path) -> list[EngineInvocation]:
+        """A single process (one model load) for every seed."""
+        return [EngineInvocation("", self.command(environment, inputs, output_dir), output_dir,
+                                 {"seeds": list(self.settings.seeds)})]
+
     def environment_variables(self, work_dir: Path) -> dict[str, str]:
         """Private parameter cache so no user-level runner.yml or download is used."""
         cache = work_dir / "openfold_cache"
@@ -260,27 +234,9 @@ class OpenFold3Engine:
                     structure = Path(f"{prefix}_model.cif")
                     if not structure.is_file():
                         continue
-                    confidence_path = Path(f"{prefix}_confidences_aggregated.json")
-                    confidence: dict[str, Any] = {}
-                    if confidence_path.is_file():
-                        try:
-                            confidence = json.loads(confidence_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError) as error:
-                            confidence = {"unreadable": f"{type(error).__name__}: {error}"}
-                    score = confidence.get(RANKING_METRIC)
-                    if not isinstance(score, (int, float)):
-                        score = None
-                    predictions.append(
-                        RawPrediction(
-                            query_id=request.query_id,
-                            seed=seed,
-                            sample=sample,
-                            structure_path=structure,
-                            confidence=confidence,
-                            ranking_metric=RANKING_METRIC if score is not None else None,
-                            ranking_score=float(score) if score is not None else None,
-                        )
-                    )
+                    confidence = read_confidence(Path(f"{prefix}_confidences_aggregated.json"))
+                    predictions.append(ranked_prediction(request.query_id, seed, sample, structure, confidence,
+                                                         RANKING_METRIC))
         return predictions
 
     def expected_members(self, requests: list[ComplexRequest]) -> set[tuple[str, int, int]]:
@@ -298,18 +254,14 @@ class OpenFold3Engine:
             "engine": self.engine_id,
             "checkpoint_path": str(self.settings.checkpoint_path),
             "checkpoint_staged_path": str(self.checkpoint_path),
-            "checkpoint_sha256": self.checkpoint_sha256,
+            "checkpoint_sha256": self.digests["checkpoint"],
+            "assets": self.asset_provenance(),
             "seeds": list(self.settings.seeds),
             "diffusion_samples": self.settings.diffusion_samples,
+            "sample_meaning": "generation index within the seed",
+            "capabilities": vars(self.capabilities()),
+            "unsupported_inputs": list(self.unsupported_inputs),
             "runner": self.runner_settings(),
-            "staged_msas": [
-                {
-                    "source": str(item.source),
-                    "source_sha256": item.source_sha256,
-                    "staged": str(item.destination.name),
-                    "staged_sha256": item.staged_sha256,
-                    "role": item.destination.parent.parent.name,
-                }
-                for item in self.staged_msas
-            ],
+            "staged_msas": self.staged_msa_provenance(),
         }
+

@@ -1,0 +1,99 @@
+"""Synthetic complexes for the fake engine executables.
+
+A straight backbone per protein chain and an RDKit conformer of the ligand
+SMILES placed away from the protein. Environment variables with an
+engine-specific prefix (for example ``FAKE_OF3``) inject failures:
+
+- ``<PREFIX>_SCRAMBLE_QUERY``: comma-separated queries whose ligand atoms are scattered.
+- ``<PREFIX>_MIRROR_QUERY``: queries whose ligand coordinates are mirrored.
+- ``<PREFIX>_LIGAND_CENTER``: "x,y,z" of the ligand centroid (default 20,-12,0).
+"""
+
+from __future__ import annotations
+
+import os
+
+import gemmi
+import numpy as np
+from rdkit import Chem
+from rdkit.Chem import AllChem
+
+THREE = {
+    "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE", "G": "GLY", "H": "HIS",
+    "I": "ILE", "K": "LYS", "L": "LEU", "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN",
+    "R": "ARG", "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
+}
+
+
+def env_set(name: str) -> set[str]:
+    """Comma-separated values of an environment variable."""
+    return {value for value in os.environ.get(name, "").split(",") if value}
+
+
+def build_complex(
+    query_id: str,
+    proteins: list[tuple[str, str]],
+    ligand_chain: str,
+    smiles: str,
+    seed: int,
+    sample: int,
+    prefix: str,
+    ligand_name: str = "LIG",
+) -> gemmi.Structure:
+    """Synthetic predicted complex.
+
+    Args:
+        query_id: Query (structure) name.
+        proteins: (chain id, sequence) per protein chain copy.
+        ligand_chain: Ligand chain id.
+        smiles: Ligand SMILES.
+        seed: Model seed (varies the conformer).
+        sample: Sample index (varies the conformer).
+        prefix: Environment-variable prefix for injected failures.
+        ligand_name: Ligand residue name.
+    """
+    structure = gemmi.Structure()
+    structure.name = query_id
+    model = gemmi.Model(1)
+    offset = 0.0
+    for chain_id, sequence in proteins:
+        chain = gemmi.Chain(chain_id)
+        for position, letter in enumerate(sequence, start=1):
+            residue = gemmi.Residue()
+            residue.name = THREE[letter]
+            residue.seqid = gemmi.SeqId(position, " ")
+            residue.entity_type = gemmi.EntityType.Polymer
+            for index, (name, element) in enumerate((("N", "N"), ("CA", "C"), ("C", "C"), ("O", "O"))):
+                atom = gemmi.Atom()
+                atom.name, atom.element = name, gemmi.Element(element)
+                atom.pos = gemmi.Position(3.8 * position + 0.9 * index, offset, 0.0)
+                residue.add_atom(atom)
+            chain.add_residue(residue)
+        model.add_chain(chain)
+        offset += 30.0
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    AllChem.EmbedMolecule(molecule, randomSeed=seed * 100 + sample)
+    molecule = Chem.RemoveHs(molecule)
+    xyz = molecule.GetConformer().GetPositions()
+    center = [float(v) for v in os.environ.get(f"{prefix}_LIGAND_CENTER", "20,-12,0").split(",")]
+    xyz = xyz - xyz.mean(axis=0) + np.array(center)
+    if query_id in env_set(f"{prefix}_SCRAMBLE_QUERY"):
+        xyz = xyz + np.random.default_rng(0).normal(scale=4.0, size=xyz.shape)
+    if query_id in env_set(f"{prefix}_MIRROR_QUERY"):
+        xyz[:, 0] = 40.0 - xyz[:, 0]
+    chain = gemmi.Chain(ligand_chain)
+    residue = gemmi.Residue()
+    residue.name = ligand_name
+    residue.seqid = gemmi.SeqId(1, " ")
+    residue.entity_type = gemmi.EntityType.NonPolymer
+    for index, atom_record in enumerate(molecule.GetAtoms()):
+        atom = gemmi.Atom()
+        atom.name = f"{atom_record.GetSymbol()}{index + 1}"
+        atom.element = gemmi.Element(atom_record.GetSymbol())
+        atom.pos = gemmi.Position(*map(float, xyz[index]))
+        residue.add_atom(atom)
+    chain.add_residue(residue)
+    model.add_chain(chain)
+    structure.add_model(model)
+    structure.setup_entities()
+    return structure

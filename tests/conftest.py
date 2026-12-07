@@ -19,28 +19,40 @@ LIGANDS = {
 }
 
 
+#: Fake engine packs: distribution, default version, console script and fake implementation.
+FAKE_ENGINES = {
+    "openfold3": ("openfold3", "0.5.1", "run_openfold", "fake_openfold.py"),
+    "boltz": ("boltz-community", "2.15.2", "boltz", "fake_boltz.py"),
+    "rf3": ("rc-foundry", "1.0.0", "rf3", "fake_rf3.py"),
+}
+
+
 def build_engine_pack(
-    tmp_path: Path, *, version: str = "0.5.1", name: str = "of3.tar.gz", marker: str = ""
+    tmp_path: Path, *, version: str | None = None, name: str = "of3.tar.gz", marker: str = "",
+    engine: str = "openfold3",
 ) -> Path:
     """conda-pack-like archive whose interpreter is the test interpreter."""
-    prefix = tmp_path / f"pack_{version}"
+    distribution, default_version, script, fake = FAKE_ENGINES[engine]
+    version = version or default_version
+    prefix = tmp_path / f"pack_{engine}_{version}"
     bin_dir, site = prefix / "bin", prefix / "site"
     bin_dir.mkdir(parents=True)
     (prefix / "marker.txt").write_text(marker)
-    (site / f"openfold3-{version}.dist-info").mkdir(parents=True)
-    (site / f"openfold3-{version}.dist-info" / "METADATA").write_text(
-        f"Metadata-Version: 2.1\nName: openfold3\nVersion: {version}\n"
-    )
-    shutil.copyfile(HERE / "fake_openfold.py", site / "fake_openfold.py")
+    # Installed dist-info directories use the normalized (underscore) project name.
+    info = site / f"{distribution.replace('-', '_')}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {distribution}\nVersion: {version}\n")
+    for helper in (fake, "fake_structures.py"):
+        shutil.copyfile(HERE / helper, site / helper)
     root = 'ROOT="$(cd "$(dirname "$0")/.." && pwd)"'
     (bin_dir / "python").write_text(
         f'#!/bin/sh\n{root}\nPYTHONPATH="$ROOT/site" exec "{sys.executable}" "$@"\n'
     )
-    (bin_dir / "run_openfold").write_text(
-        f'#!/bin/sh\n{root}\nexec "$ROOT/bin/python" "$ROOT/site/fake_openfold.py" "$@"\n'
+    (bin_dir / script).write_text(
+        f'#!/bin/sh\n{root}\nexec "$ROOT/bin/python" "$ROOT/site/{fake}" "$@"\n'
     )
-    for script in bin_dir.iterdir():
-        script.chmod(0o755)
+    for item in bin_dir.iterdir():
+        item.chmod(0o755)
     archive = tmp_path / name
     with tarfile.open(archive, "w:gz") as handle:
         for path in sorted(prefix.rglob("*")):
@@ -48,6 +60,18 @@ def build_engine_pack(
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     Path(f"{archive}.sha256").write_text(f"{digest}  {archive.name}\n")
     return archive
+
+
+def build_mols_archive(path: Path) -> Path:
+    """Tar archive shaped like Boltz's mols.tar (top-level ``mols/`` directory)."""
+    import io
+
+    with tarfile.open(path, "w") as handle:
+        for member, data in (("mols/ALA.pkl", b"fake ccd ala"), ("mols/LIG.pkl", b"fake ccd lig")):
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            handle.addfile(info, io.BytesIO(data))
+    return path
 
 
 def build_tool_pack(tmp_path: Path, *, name: str = "colabfold.tar.gz") -> Path:
@@ -198,16 +222,48 @@ def write_a3m(path: Path, sequence: str = SEQUENCE) -> Path:
 
 @pytest.fixture
 def predict_inputs(tmp_path):
-    """Everything a local fold/predict run needs, with the fake engine."""
+    """Everything a local fold/predict run needs, with the fake engines."""
     checkpoint = tmp_path / "of3-ob-test.pt"
     checkpoint.write_bytes(b"fake parameters")
+    boltz = tmp_path / "boltz2"
+    boltz.mkdir()
+    (boltz / "boltz2_conf.ckpt").write_bytes(b"fake boltz parameters")
+    (boltz / "boltz2_aff.ckpt").write_bytes(b"fake boltz affinity parameters")
+    rf3 = tmp_path / "rf3_test.ckpt"
+    rf3.write_bytes(b"fake rf3 parameters")
     return {
         "pack": build_engine_pack(tmp_path),
         "checkpoint": checkpoint,
+        "boltz_pack": build_engine_pack(tmp_path, engine="boltz", name="boltz.tar.gz"),
+        "boltz_checkpoint": boltz / "boltz2_conf.ckpt",
+        "boltz_affinity": boltz / "boltz2_aff.ckpt",
+        "boltz_mols": build_mols_archive(boltz / "mols.tar"),
+        "rf3_pack": build_engine_pack(tmp_path, engine="rf3", name="rf3.tar.gz"),
+        "rf3_checkpoint": rf3,
         "ligands": write_ligands(tmp_path / "ligands.sdf"),
         "msa": write_a3m(tmp_path / "receptor_A.a3m"),
         "root": tmp_path,
     }
+
+
+@pytest.fixture
+def engine_entry(predict_inputs):
+    """Engine settings of one fake engine (one seed, two samples)."""
+
+    def make(engine: str = "openfold3", **overrides):
+        paths = {
+            "openfold3": {"env_pack_path": predict_inputs["pack"], "checkpoint_path": predict_inputs["checkpoint"]},
+            "boltz": {
+                "env_pack_path": predict_inputs["boltz_pack"],
+                "checkpoint_path": predict_inputs["boltz_checkpoint"],
+                "affinity_checkpoint_path": predict_inputs["boltz_affinity"],
+                "mols_archive_path": predict_inputs["boltz_mols"],
+            },
+            "rf3": {"env_pack_path": predict_inputs["rf3_pack"], "checkpoint_path": predict_inputs["rf3_checkpoint"]},
+        }[engine]
+        return {"engine": engine, **paths, "seeds": [3], "diffusion_samples": 2, **overrides}
+
+    return make
 
 
 @pytest.fixture

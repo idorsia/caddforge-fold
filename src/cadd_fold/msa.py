@@ -59,6 +59,42 @@ def read_query_sequence(path: Path) -> str:
         return _query_sequence(handle.readlines(), Path(path))
 
 
+def read_a3m_records(path: Path) -> list[tuple[str, str]]:
+    """All records of an A3M file in order.
+
+    Comment lines before the first header are skipped and multi-line sequences
+    are joined. Lower-case insertion states are kept.
+
+    Args:
+        path: A3M file.
+
+    Returns:
+        list[tuple[str, str]]: (header without ``>``, aligned sequence) per record.
+
+    Raises:
+        MSAError: If sequence data precede the first header.
+    """
+    records: list[tuple[str, str]] = []
+    header: str | None = None
+    parts: list[str] = []
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.strip().replace("\x00", "")
+            if not line or (header is None and line.startswith("#")):
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    records.append((header, "".join(parts)))
+                header, parts = line[1:], []
+                continue
+            if header is None:
+                raise MSAError(f"{path} is not an A3M file: sequence data before the first header")
+            parts.append(line)
+    if header is not None:
+        records.append((header, "".join(parts)))
+    return records
+
+
 def validate_msa(path: Path, sequence: str) -> str:
     """Require an existing A3M whose query row equals the chain sequence.
 

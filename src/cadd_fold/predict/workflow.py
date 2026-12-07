@@ -38,13 +38,15 @@ from caddforge.core.workflow import Workflow
 
 from ..chemistry import Microstate, load_microstates, map_prediction
 from ..engines import (
+    BaseEngine,
     ChainInput,
     ComplexRequest,
+    EngineAsset,
     EngineError,
-    OpenFold3Engine,
+    EngineSettingsBase,
     RawPrediction,
+    create_engine,
 )
-from ..engines.openfold3 import OpenFold3Settings
 from ..manifest import (
     COMMIT_ORDER,
     MICROSTATE_COLUMNS,
@@ -67,12 +69,13 @@ PUBLICATION_ATTEMPTS = 2
 
 @dataclass
 class _EngineRun:
-    engine: OpenFold3Engine
+    engine: BaseEngine
     version: str
     environment: dict[str, str]
     returncode: int
     predictions: list[RawPrediction]
     expected: set[tuple[str, int, int]] = field(default_factory=set)
+    invocations: list[dict[str, Any]] = field(default_factory=list)
 
 
 class PredictWorkflow(Workflow):
@@ -116,24 +119,34 @@ class PredictWorkflow(Workflow):
             if chain.paired_msa_path is not None:
                 msas[str(chain.paired_msa_path)] = validate_msa(chain.paired_msa_path, chain.sequence)
         engines = []
-        for settings in self.config.engines:
-            checkpoint = Path(settings.checkpoint_path)
-            if not checkpoint.is_file():
-                raise ValueError(f"Engine checkpoint not found: {checkpoint}")
-            engines.append(
-                {
-                    "engine": settings.engine,
-                    "env_pack_path": str(settings.env_pack_path),
-                    "env_pack_sha256": pack_digest(settings.env_pack_path),
-                    "checkpoint_path": str(checkpoint),
-                    "checkpoint_sha256": _reviewed_checkpoint_digest(settings),
-                    "checkpoint_digest_source": (
-                        "config" if settings.checkpoint_sha256
-                        else "sidecar" if Path(f"{checkpoint}.sha256").is_file()
-                        else "computed"
-                    ),
+        for settings in self.config.enabled_engines():
+            assets: dict[str, dict[str, Any]] = {}
+            for asset in settings.assets():
+                path = Path(asset.path)
+                if not path.is_file():
+                    raise ValueError(f"Engine {settings.engine}: {asset.name} not found: {path}")
+                digest, source = _reviewed_asset_digest(asset)
+                assets[asset.name] = {
+                    "path": str(path),
+                    "sha256": digest,
+                    "digest_source": source,
+                    "size_bytes": path.stat().st_size,
+                    "consumed": asset.consumed,
                 }
-            )
+            record = {
+                "engine": settings.engine,
+                "env_pack_path": str(settings.pack_path),
+                "env_pack_sha256": pack_digest(settings.pack_path),
+                "assets": assets,
+            }
+            if "checkpoint" in assets:
+                # Flat checkpoint fields keep earlier reviewed-input readers working.
+                record.update(
+                    checkpoint_path=assets["checkpoint"]["path"],
+                    checkpoint_sha256=assets["checkpoint"]["sha256"],
+                    checkpoint_digest_source=assets["checkpoint"]["digest_source"],
+                )
+            engines.append(record)
         reviewed = {
             "ligands": {"path": str(self.config.ligands_path), "sha256": file_sha256(Path(self.config.ligands_path))},
             "msas": msas,
@@ -158,7 +171,7 @@ class PredictWorkflow(Workflow):
                 "section": self.section,
                 "job_name": self.config.job_name,
                 "microstates": len(microstates),
-                "engines": [engine.engine for engine in self.config.engines],
+                "engines": [engine.engine for engine in self.config.enabled_engines()],
                 "reviewed_inputs": reviewed,
             },
         )
@@ -196,7 +209,7 @@ class PredictWorkflow(Workflow):
             )
             runs = [
                 self._run_engine(settings, record, requests, work, output, cache_root, context, run_dir)
-                for settings, record in zip(self.config.engines, reviewed["engines"])
+                for settings, record in zip(self.config.enabled_engines(), reviewed["engines"])
             ]
             workers = self.config.qc.workers or context.cpus_per_task
             rows = self._process(runs, requests, output, workers)
@@ -282,9 +295,35 @@ class PredictWorkflow(Workflow):
         ]
 
     # ------------------------------------------------------------------ engine
+    @staticmethod
+    def _stage_assets(
+        settings: EngineSettingsBase, record: dict[str, Any], cache_root: Path
+    ) -> tuple[dict[str, Path], dict[str, str]]:
+        """Stage consumed assets into the node-local cache and verify every reviewed digest."""
+        reviewed = _asset_records(record)
+        assets: dict[str, Path] = {}
+        digests: dict[str, str] = {}
+        for asset in settings.assets():
+            entry = reviewed.get(asset.name)
+            if entry is None:
+                raise InputChangedError(f"Engine {settings.engine}: {asset.name} was not reviewed at submission")
+            if asset.consumed:
+                path = stage_verified_file(Path(asset.path), entry["sha256"], cache_root / "files")
+            else:
+                # Present for the engine's own checks but never loaded: link it in place.
+                path = Path(asset.path)
+                size = entry.get("size_bytes")
+                if not path.is_file() or (size is not None and path.stat().st_size != size):
+                    raise InputChangedError(
+                        f"Engine {settings.engine}: {asset.name} {path} is missing or changed size after review"
+                    )
+            assets[asset.name] = path
+            digests[asset.name] = entry["sha256"]
+        return assets, digests
+
     def _run_engine(
         self,
-        settings: OpenFold3Settings,
+        settings: EngineSettingsBase,
         record: dict[str, Any],
         requests: list[ComplexRequest],
         work: Path,
@@ -293,63 +332,84 @@ class PredictWorkflow(Workflow):
         context: RuntimeContext,
         run_dir: Path,
     ) -> _EngineRun:
-        report_stage(f"{settings.engine}_checkpoint", summary="Staging and verifying model parameters")
-        checkpoint = stage_verified_file(
-            Path(settings.checkpoint_path), record["checkpoint_sha256"], cache_root / "files"
-        )
-        engine = OpenFold3Engine(settings, checkpoint_path=checkpoint, checkpoint_sha256=record["checkpoint_sha256"])
-        engine_root = output / "engine" / engine.engine_id
-        engine_work = work / "engine" / engine.engine_id
+        engine_id = settings.engine  # type: ignore[attr-defined]
+        report_stage(f"{engine_id}_assets", summary="Staging and verifying model parameters")
+        assets, digests = self._stage_assets(settings, record, cache_root)
+        engine = create_engine(settings, assets, digests)
+        engine_root = output / "engine" / engine_id
+        engine_work = work / "engine" / engine_id
         native_out = engine_root / "outputs" if self.config.keep_engine_outputs else engine_work / "outputs"
         # Live logs: written to persistent storage locally; synchronized from
         # scratch on allocated workers. Scratch is released by the framework.
         live_logs = (work / "logs") if context.allocated_runtime else (run_dir / "logs")
         live_logs.mkdir(parents=True, exist_ok=True)
-        stdout_log = live_logs / f"{engine.engine_id}.stdout.log"
-        stderr_log = live_logs / f"{engine.engine_id}.stderr.log"
         reporter = current_reporter()
-        if reporter is not None:
-            for stream, source in (("stdout", stdout_log), ("stderr", stderr_log)):
-                reporter.register_log(
-                    run_dir / "logs" / source.name,
-                    label=f"{engine.engine_id} {stream}",
-                    stream=stream,
-                    source=source if context.allocated_runtime else None,
-                )
-        report_stage(f"{engine.engine_id}_environment", summary="Acquiring verified engine environment")
+        report_stage(f"{engine_id}_environment", summary="Acquiring verified engine environment")
+        logs: list[tuple[Path, Path]] = []
+        invocation_records: list[dict[str, Any]] = []
+        returncode = 0
         with packed_environment(
-            Path(settings.env_pack_path), cache_root, expected_sha256=record["env_pack_sha256"]
+            Path(settings.pack_path), cache_root, expected_sha256=record["env_pack_sha256"]
         ) as environment:
+            engine.prepare(engine_work, cache_root)
             env = self._engine_environment(environment, engine.environment_variables(engine_work), context)
             version = self._engine_version(engine, environment, env, engine_work)
             inputs = engine.write_inputs(requests, engine_root / "inputs")
             native_out.mkdir(parents=True, exist_ok=True)
+            invocations = engine.invocations(environment, inputs, native_out)
+            for invocation in invocations:
+                suffix = f".{invocation.name}" if invocation.name else ""
+                stdout_log = live_logs / f"{engine_id}{suffix}.stdout.log"
+                stderr_log = live_logs / f"{engine_id}{suffix}.stderr.log"
+                logs.append((stdout_log, stderr_log))
+                if reporter is not None:
+                    for stream, source in (("stdout", stdout_log), ("stderr", stderr_log)):
+                        reporter.register_log(
+                            run_dir / "logs" / source.name,
+                            label=f"{engine_id}{' ' + invocation.name if invocation.name else ''} {stream}",
+                            stream=stream,
+                            source=source if context.allocated_runtime else None,
+                        )
             report_stage(
-                f"{engine.engine_id}_inference",
-                summary=f"Predicting {len(requests)} complexes in one model load",
+                f"{engine_id}_inference",
+                total=len(invocations),
+                unit="model loads",
+                summary=f"Predicting {len(requests)} complexes in {len(invocations)} model load(s)",
             )
-            completed = run_streaming(
-                engine.command(environment, inputs, native_out),
-                cwd=engine_work,
-                stdout_path=stdout_log,
-                stderr_path=stderr_log,
-                env=env,
-            )
-        if completed.returncode != 0:
-            logger.error("%s exited with code %s", engine.engine_id, completed.returncode)
+            for done, (invocation, (stdout_log, stderr_log)) in enumerate(zip(invocations, logs), start=1):
+                invocation.output_dir.mkdir(parents=True, exist_ok=True)
+                completed = run_streaming(
+                    invocation.command,
+                    cwd=engine_work,
+                    stdout_path=stdout_log,
+                    stderr_path=stderr_log,
+                    env=env,
+                )
+                if completed.returncode != 0:
+                    # Later invocations (other seeds) are independent; their members are kept.
+                    logger.error("%s %s exited with code %s", engine_id, invocation.name or "", completed.returncode)
+                    returncode = returncode or completed.returncode
+                invocation_records.append(
+                    {"name": invocation.name, **invocation.metadata, "returncode": completed.returncode}
+                )
+                report_advance(done)
         (engine_root / "logs").mkdir(parents=True, exist_ok=True)
-        for log in (stdout_log, stderr_log):
-            copy_verified(log, engine_root / "logs" / log.name)
+        for pair in logs:
+            for log in pair:
+                copy_verified(log, engine_root / "logs" / log.name)
         predictions = engine.parse(native_out, requests)
         expected = engine.expected_members(requests)
-        logger.info("%s produced %d of %d requested structures", engine.engine_id, len(predictions), len(expected))
+        logger.info("%s produced %d of %d requested structures", engine_id, len(predictions), len(expected))
+        for note in engine.unsupported_inputs:
+            logger.warning("%s did not receive: %s", engine_id, note)
         return _EngineRun(
             engine=engine,
             version=version,
             environment=environment.provenance(),
-            returncode=completed.returncode,
+            returncode=returncode,
             predictions=predictions,
             expected=expected,
+            invocations=invocation_records,
         )
 
     @staticmethod
@@ -561,7 +621,8 @@ class PredictWorkflow(Workflow):
             "pocket_residues": self.config.pocket_residues,
             "allow_partial_ensemble": self.config.allow_partial_ensemble,
             "engines": [
-                {**run.engine.provenance(), "version": run.version, "environment": run.environment, "returncode": run.returncode}
+                {**run.engine.provenance(), "version": run.version, "environment": run.environment,
+                 "returncode": run.returncode, "invocations": run.invocations}
                 for run in runs
             ],
         }
@@ -619,14 +680,25 @@ class PredictWorkflow(Workflow):
         return committed, None
 
 
-def _reviewed_checkpoint_digest(settings: OpenFold3Settings) -> str:
-    """Pinned digest, else the published sidecar, else hash the checkpoint now."""
-    if settings.checkpoint_sha256:
-        return settings.checkpoint_sha256
-    sidecar = Path(f"{settings.checkpoint_path}.sha256")
+def _reviewed_asset_digest(asset: EngineAsset) -> tuple[str, str]:
+    """Pinned digest, else the published sidecar, else hash the file now.
+
+    Returns:
+        tuple: Digest and its source (``config``, ``sidecar`` or ``computed``).
+    """
+    if asset.sha256:
+        return asset.sha256, "config"
+    sidecar = Path(f"{asset.path}.sha256")
     if sidecar.is_file():
-        return sidecar.read_text(encoding="utf-8").split()[0].lower()
-    return file_sha256(Path(settings.checkpoint_path))
+        return sidecar.read_text(encoding="utf-8").split()[0].lower(), "sidecar"
+    return file_sha256(Path(asset.path)), "computed"
+
+
+def _asset_records(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Reviewed assets of one engine, including records written before multi-asset engines."""
+    if "assets" in record:
+        return record["assets"]
+    return {"checkpoint": {"path": record["checkpoint_path"], "sha256": record["checkpoint_sha256"]}}
 
 
 @dataclass(frozen=True)
