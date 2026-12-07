@@ -17,16 +17,17 @@ are all fatal QC are scientific outcomes and do not.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from caddforge.config import BaseConfig
@@ -49,6 +50,8 @@ from caddforge.core.task_graph import Task, read_task_result, submit_task_graph
 from caddforge.core.workflow import Workflow
 
 from ..chemistry import Microstate, load_microstates, safe_identifier
+from ..msa import assign_from_manifest
+from ..structures import validate_histidine_numbering
 from .collectors import (
     DOCKING_MANIFEST,
     PHASE_RECORD,
@@ -61,6 +64,7 @@ LOGGER_NAME = "cadd_fold.cofoldia"
 logger = logging.getLogger(LOGGER_NAME)
 STATE_FILE = "cofoldia_state.json"
 STATE_VERSION = 1
+_ChunkPlan = TypeVar("_ChunkPlan")
 OUTPUT_NAME = "cofoldia"
 HYPOTHESIS_COLUMNS = (
     "pose_id",
@@ -442,6 +446,15 @@ class CofoldiaWorkflow(Workflow):
         # Within a phase, each child is one GPU job over one prediction group
         # (prediction.gpus_per_engine groups, one model start-up each).
         groups = self._prediction_groups()
+        chains = [chain.model_copy() for chain in self.config.protein_chains]
+        if msa_manifest is not None:
+            assign_from_manifest(chains, msa_manifest)
+        alignment_inputs = {
+            path for chain in chains for path in (chain.unpaired_msa_path, chain.paired_msa_path)
+            if path is not None
+        }
+        if msa_manifest is not None:
+            alignment_inputs.add(msa_manifest)
         for engine in self.config.engines.enabled():
             compute = prediction.engine_profile(engine.engine)
             specs = []
@@ -468,7 +481,8 @@ class CofoldiaWorkflow(Workflow):
                                        {"group": group["index"], "engine": engine.engine,
                                         "microstates": list(group["microstates"])}))
             parents[engine.engine] = self._phase(_predict_phase_name(engine.engine), specs, collect_children,
-                                                 compute, max_concurrent=prediction.max_concurrent)
+                                                 compute, max_concurrent=prediction.max_concurrent,
+                                                 inputs=[*alignment_inputs, *(group["ligands_path"] for group in groups)])
         self._wait(list(parents.values()))
         return {engine: self._phase_record(parent) for engine, parent in parents.items()}
 
@@ -594,6 +608,13 @@ class CofoldiaWorkflow(Workflow):
         from cadd_md.cluster_complexes import ClusterComplexesConfig
 
         report_stage(name, summary=f"Joint receptor-ligand clustering ({name})")
+        settings = phase.settings.model_dump(mode="json")
+        if name == "cluster2":
+            preferences = settings["representative"]["prefer"]
+            settings["representative"]["prefer"] = [
+                {"column": "source", "values": ["cofold", "gnina"]},
+                *(rule for rule in preferences if rule["column"] != "source"),
+            ]
         parents = {}
         for chunk in chunks:
             if not chunk["usable_manifests"]:
@@ -604,7 +625,7 @@ class CofoldiaWorkflow(Workflow):
             try:
                 config = ClusterComplexesConfig.model_validate(
                     {
-                        **phase.settings.model_dump(mode="json"),
+                        **settings,
                         "pose_manifest_paths": manifests,
                         "group_by": ["microstate_id"],
                         "cluster_id_prefix": prefix,
@@ -615,7 +636,7 @@ class CofoldiaWorkflow(Workflow):
             except Exception as error:  # noqa: BLE001 - reported per chunk, never fatal
                 preparation.append({"key": "cluster", "error": f"{type(error).__name__}: {error}", "metadata": {}})
             parents[chunk["index"]] = self._phase(group, specs, collect_children, phase.compute,
-                                                  inputs=manifests, preparation_failures=preparation)
+                                                  inputs=_pose_inputs(manifests), preparation_failures=preparation)
         self._wait(list(parents.values()))
         outputs: dict[int, dict[str, str]] = {}
         for index, parent in parents.items():
@@ -654,11 +675,10 @@ class CofoldiaWorkflow(Workflow):
             manifests = [Path(path) for path in manifests if path and Path(path).is_file()]
             if manifests:
                 planned.append((chunk, manifests))
-        # Concurrency limits apply per bulk submission: share the phase-wide limit.
-        share = max(1, docking.max_concurrent // max(1, len(planned))) if docking.max_concurrent else None
         parents = {}
-        for chunk, manifests in planned:
+        for (chunk, manifests), share in self._limited_chunks(planned, parents, docking.max_concurrent):
             specs, preparation = [], []
+            ligand_inputs: set[Path] = set()
             for manifest, row in ((path, row) for path in manifests for row in _rows(path)):
                 metadata = {
                     "parent_pose_id": row["pose_id"],
@@ -674,12 +694,14 @@ class CofoldiaWorkflow(Workflow):
                 if gnina_settings.get("cpu") is None and runtime["backend"] == "slurm":
                     # GNINA's auto-detection sees every core of the node, not the allocation.
                     gnina_settings["cpu"] = runtime["slurm_cpus_per_task"]
+                ligand_path = self.root / "inputs" / "microstates" / f"{safe_identifier(row['microstate_id'])}.sdf"
+                ligand_inputs.add(ligand_path)
                 try:
                     config = GninaConfig.model_validate(
                         {
                             **gnina_settings,
                             "receptor_path": _resolve(manifest, row["receptor_file"]),
-                            "ligand_path": self.root / "inputs" / "microstates" / f"{safe_identifier(row['microstate_id'])}.sdf",
+                            "ligand_path": ligand_path,
                             "autobox_ligand_path": _resolve(manifest, row["pose_file"]),
                             **runtime,
                         }
@@ -690,7 +712,8 @@ class CofoldiaWorkflow(Workflow):
                 specs.append(ChildSpec(key, "docking/gnina", config, metadata))
             parents[chunk["index"]] = self._phase(
                 f"gnina-{chunk['index']:04d}", specs, collect_docking, docking.compute,
-                inputs=manifests, max_concurrent=share, preparation_failures=preparation,
+                inputs=_pose_inputs(manifests) | ligand_inputs,
+                max_concurrent=share, preparation_failures=preparation,
                 options={"run_posebusters": docking.run_posebusters},
             )
         self._wait(list(parents.values()))
@@ -714,6 +737,31 @@ class CofoldiaWorkflow(Workflow):
         return outputs
 
     # ------------------------------------------------------------------ graph mechanics
+
+    def _limited_chunks(
+        self,
+        planned: list[tuple[dict[str, Any], _ChunkPlan]],
+        parents: dict[int, Job],
+        limit: int | None,
+    ) -> Iterator[tuple[tuple[dict[str, Any], _ChunkPlan], int | None]]:
+        """Yield chunk plans while reserving a combined limit on active array slots."""
+        if not planned:
+            return
+        if limit is None:
+            yield from ((item, None) for item in planned)
+            return
+        width = min(len(planned), limit)
+        share = limit // width
+        active: dict[str, Job] = {}
+        for chunk, payload in planned:
+            if len(active) == width:
+                completed = self._wait(list(active.values()), until_one_finishes=True)
+                for job_id in completed:
+                    del active[job_id]
+            yield (chunk, payload), share
+            parent = parents[chunk["index"]]
+            active[parent.id] = parent
+
     def _phase(
         self,
         name: str,
@@ -849,10 +897,11 @@ class CofoldiaWorkflow(Workflow):
         atomic_write_json(self.root / STATE_FILE, self.state)
         return entry
 
-    def _wait(self, parents: list[Job]) -> None:
+    def _wait(self, parents: list[Job], *, until_one_finishes: bool = False) -> set[str]:
         settings = self.config.orchestration
         deadline = time.monotonic() + settings.wait_timeout_seconds if settings.wait_timeout_seconds else None
         pending = {parent.id: parent for parent in parents}
+        completed: set[str] = set()
         while pending:
             if read_state(self.job).get("phase") == "cancelled":
                 raise InterruptedError("Cofoldia cancellation requested")
@@ -865,11 +914,13 @@ class CofoldiaWorkflow(Workflow):
                     continue
                 if current.status in TERMINAL or read_task_result(current) is not None:
                     pending.pop(identifier)
-            if not pending:
-                return
+                    completed.add(identifier)
+            if not pending or (until_one_finishes and completed):
+                break
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Phase monitoring timed out; science remains registered and can be resumed")
             time.sleep(settings.poll_interval_seconds)
+        return completed
 
     @staticmethod
     def _phase_record(parent: Job) -> dict[str, Any]:
@@ -948,19 +999,23 @@ class CofoldiaWorkflow(Workflow):
             settings["cpu_threads"] = int(runtime["slurm_cpus_per_task"] or 1)
         planned = [(chunk, hypotheses[chunk["index"]]) for chunk in chunks
                    if hypotheses.get(chunk["index"], {}).get("rows")]
-        share = max(1, phase.max_concurrent // max(1, len(planned))) if phase.max_concurrent else None
         parents: dict[int, Job] = {}
-        for chunk, entry in planned:
+        validated_receptors: set[Path] = set()
+        for (chunk, entry), share in self._limited_chunks(planned, parents, phase.max_concurrent):
             specs, preparation = [], []
             for row in entry["rows"]:
                 key = safe_identifier(row["pose_id"])
                 metadata = {"pose_id": row["pose_id"], "microstate_id": row["microstate_id"],
                             "ligand_id": row["ligand_id"]}
                 try:
+                    receptor = Path(row["receptor_file"])
+                    if receptor not in validated_receptors:
+                        validate_histidine_numbering(receptor, self.config.protein_chains)
+                        validated_receptors.add(receptor)
                     config = MinimizeConfig.model_validate(
                         {
                             **settings,
-                            "protein_pdb_path": row["receptor_file"],
+                            "protein_pdb_path": receptor,
                             "ligand_path": self._single_record(row, key),
                             # Predicted receptors omit the chain-terminal OXT.
                             "terminal_oxt": "reconstruct",
@@ -973,7 +1028,7 @@ class CofoldiaWorkflow(Workflow):
                 specs.append(ChildSpec(key, "md/minimize", config, metadata))
             parents[chunk["index"]] = self._phase(
                 f"minimize-{chunk['index']:04d}", specs, collect_children, phase.compute,
-                inputs=entry["sources"], max_concurrent=share, preparation_failures=preparation,
+                inputs=_pose_inputs(entry["sources"]), max_concurrent=share, preparation_failures=preparation,
             )
         self._wait(list(parents.values()))
         outcomes: dict[str, dict[str, Any]] = {}
@@ -981,25 +1036,36 @@ class CofoldiaWorkflow(Workflow):
             entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
             for item in entry.get("preparation_failures", []):
                 outcomes[item["metadata"]["pose_id"]] = {"status": "failed", "error": f"preparation: {item['error']}"}
-            pose_of = {child["key"]: child["metadata"]["pose_id"] for child in entry["children"]}
-            for child in self._phase_record(parent)["children"]:
-                if child["key"] in pose_of:
-                    outcomes[pose_of[child["key"]]] = _minimization_outcome(child)
-            for pose_id in pose_of.values():
-                outcomes.setdefault(pose_id, {"status": "failed", "error": "minimization produced no committed result"})
+            results = {child["key"]: child for child in self._phase_record(parent)["children"]}
+            for child in entry["children"]:
+                pose_id = child["metadata"]["pose_id"]
+                if result := results.get(child["key"]):
+                    outcomes[pose_id] = _minimization_outcome(result, Path(child["run_directory"]) / "results")
+                else:
+                    outcomes[pose_id] = {"status": "failed", "error": "minimization produced no committed result"}
         return outcomes
 
     def _single_record(self, row: dict[str, Any], key: str) -> Path:
         """The hypothesis ligand as a one-record SDF (md/minimize reads exactly one molecule)."""
         path = Path(row["pose_file"])
-        index = int(row.get("source_record_index") or 1)
         records = list(iter_sdf_records(path))
-        if len(records) == 1 and index == 1:
+        raw_index = row.get("source_record_index")
+        if raw_index in (None, "") and len(records) != 1:
+            raise ValueError(f"An explicit source_record_index is required for {path}")
+        index = int(raw_index) if raw_index not in (None, "") else 1
+        if not 1 <= index <= len(records):
+            raise ValueError(f"source_record_index {index} is outside 1..{len(records)} for {path}")
+        if len(records) == 1:
             return path
         assert self.root is not None
-        single = self.root / "inputs" / "minimization" / f"{key}.sdf"
+        record = _terminated(records[index - 1]).encode("utf-8")
+        digest = hashlib.sha256(record).hexdigest()
+        single = self.root / "inputs" / "minimization" / digest / f"{key}.sdf"
         single.parent.mkdir(parents=True, exist_ok=True)
-        single.write_text(_terminated(records[index - 1]), encoding="utf-8")
+        if not single.is_file() or file_sha256(single) != digest:
+            temporary = single.with_name(f".{single.name}.pending")
+            temporary.write_bytes(record)
+            temporary.replace(single)
         return single
 
     # ------------------------------------------------------------------ finalize
@@ -1017,6 +1083,7 @@ class CofoldiaWorkflow(Workflow):
         output.mkdir(parents=True, exist_ok=True)
         enabled = self.config.minimization.enabled
         hypotheses: list[dict[str, Any]] = []
+        minimized_checksums: dict[str, str] = {}
         for chunk in chunks:
             for row in hypotheses_by_chunk.get(chunk["index"], {}).get("rows", []):
                 record = dict(row)
@@ -1029,6 +1096,16 @@ class CofoldiaWorkflow(Workflow):
                 for column in (*PATH_COLUMNS, *MINIMIZED_PATH_COLUMNS):
                     value = record.get(column, "")
                     record[column] = os.path.relpath(value, output) if value else ""
+                try:
+                    hashes = {
+                        record[column]: file_sha256((output / record[column]).resolve())
+                        for column in MINIMIZED_PATH_COLUMNS if record[column]
+                    }
+                except OSError as error:
+                    record.update(dict.fromkeys(MINIMIZATION_COLUMNS, ""))
+                    record.update(minimization_status="failed", minimization_error=f"Cannot read minimized artifacts: {error}")
+                else:
+                    minimized_checksums.update(hashes)
                 hypotheses.append(record)
         counts = Counter(row["microstate_id"] for row in hypotheses)
         microstate_rows = []
@@ -1045,12 +1122,15 @@ class CofoldiaWorkflow(Workflow):
         _write_csv(output / "hypotheses.csv", (*HYPOTHESIS_COLUMNS, *MINIMIZATION_COLUMNS), hypotheses)
         _write_csv(output / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
         referenced = {
-            value for row in hypotheses for column in (*PATH_COLUMNS, *MINIMIZED_PATH_COLUMNS)
+            value for row in hypotheses for column in PATH_COLUMNS
             if (value := row[column])
         }
         atomic_write_json(
             output / "manifest_checksums.json",
-            {"algorithm": "sha256", "files": {name: file_sha256((output / name).resolve()) for name in sorted(referenced)}},
+            {"algorithm": "sha256", "files": {
+                **{name: file_sha256((output / name).resolve()) for name in sorted(referenced)},
+                **minimized_checksums,
+            }},
         )
         atomic_write_json(
             output / "hypotheses.schema.json",
@@ -1114,11 +1194,23 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
     return tasks
 
 
+def _pose_inputs(manifests: list[str] | list[Path]) -> set[Path]:
+    """Files consumed by a phase, including coordinates referenced by its manifests."""
+    inputs: set[Path] = set()
+    for manifest in map(Path, manifests):
+        inputs.add(manifest)
+        if manifest.is_file():
+            for row in _rows(manifest):
+                for column in PATH_COLUMNS:
+                    if row.get(column):
+                        inputs.add(_resolve(manifest, row[column]))
+    return inputs
+
+
 def _fingerprint(paths: Any) -> str:
     """Identity of a phase's input files (path and content)."""
-    import hashlib
-
-    entries = sorted((str(Path(p).resolve()), file_sha256(Path(p)) if Path(p).is_file() else "missing") for p in paths)
+    resolved = {Path(path).resolve() for path in paths}
+    entries = [(str(path), file_sha256(path) if path.is_file() else "missing") for path in sorted(resolved)]
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
 
 
@@ -1178,7 +1270,7 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
     temporary.replace(path)
 
 
-def _minimization_outcome(child: dict[str, Any]) -> dict[str, Any]:
+def _minimization_outcome(child: dict[str, Any], results_dir: Path) -> dict[str, Any]:
     """Hypothesis columns from one committed md/minimize child record.
 
     A strict-quality rejection keeps its finite structures (``quality_rejected``);
@@ -1187,13 +1279,15 @@ def _minimization_outcome(child: dict[str, Any]) -> dict[str, Any]:
     """
     paths, metrics = child.get("paths", {}), child.get("metrics", {})
     flags: list[str] = []
+    extra: dict[str, Any] = {}
     record_path = paths.get("result_record")
     if record_path and Path(record_path).is_file():
         try:
             extra = json.loads(Path(record_path).read_text(encoding="utf-8")).get("extra", {})
             flags = [str(item.get("code", item)) if isinstance(item, dict) else str(item)
                      for item in extra.get("quality_flags", [])]
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, TypeError):
+            extra = {}
             logger.warning("Unreadable minimization result record %s", record_path, exc_info=True)
     files = {
         "minimized_pose_file": paths.get("minimized_ligand", ""),
@@ -1201,10 +1295,20 @@ def _minimization_outcome(child: dict[str, Any]) -> dict[str, Any]:
         "minimized_complex_file": paths.get("minimized_complex", ""),
         "minimization_diagnostics_file": paths.get("diagnostics", ""),
     }
-    files = {column: value if value and Path(value).is_file() else "" for column, value in files.items()}
     completed = child.get("status") == JobStatus.COMPLETED.value
-    if not completed and not files["minimized_pose_file"]:
+    rejected = child.get("status") == JobStatus.FAILED.value and extra.get("strict_quality_failed") is True
+    if extra.get("retained_scratch") or not (completed or rejected):
         return {"status": "failed", "error": child.get("error") or f"md/minimize {child.get('status', 'MISSING')}"}
+    published_root = results_dir.resolve()
+    for column, value in files.items():
+        if value:
+            path = Path(value)
+            try:
+                if path.resolve().is_relative_to(published_root) and path.is_file() and path.stat().st_size:
+                    continue
+            except OSError:
+                logger.warning("Cannot inspect minimized artifact %s", path, exc_info=True)
+        return {"status": "failed", "error": f"Missing persistent minimization artifact: {column}"}
 
     def value(name: str) -> Any:
         return metrics.get(name, "")

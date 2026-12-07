@@ -258,3 +258,20 @@ def test_extracted_archive_is_verified_and_repaired(tmp_path):
     with pytest.raises(InputChangedError, match="unsafe"):
         extract_verified_archive(unsafe, "b" * 64, tmp_path / "cache")
     assert not (tmp_path / "cache" / "escape.txt").exists()
+
+
+def test_boltz_records_when_missing_msa_disables_pairing(tmp_path, predict_inputs):
+    from dataclasses import replace
+
+    import yaml
+
+    from cadd_fold.engines import BoltzEngine, BoltzSettings
+
+    request = _heteromer_request(tmp_path, predict_inputs)
+    chains = request.chains[0], replace(request.chains[1], unpaired_msa=None, unpaired_msa_sha256=None)
+    engine = BoltzEngine(BoltzSettings(enabled=False), {}, {})
+    inputs = engine.write_inputs([replace(request, chains=chains)], tmp_path / "boltz")
+    document = yaml.safe_load((inputs / "q00001.yaml").read_text())
+    assert document["sequences"][0]["protein"]["msa"].endswith("unpaired.a3m")
+    assert document["sequences"][1]["protein"]["msa"] == "empty"
+    assert "available alignments are used unpaired" in engine.unsupported_inputs[0]

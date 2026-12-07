@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .predict.config import ProteinChain
 
 
 class StructureParseError(ValueError):
@@ -87,3 +91,31 @@ def write_receptor_pdb(source: Path, destination: Path, *, ligand_chain: str) ->
     structure.setup_entities()
     destination.parent.mkdir(parents=True, exist_ok=True)
     structure.write_pdb(str(destination))
+
+
+def validate_histidine_numbering(path: Path, chains: list[ProteinChain]) -> None:
+    """Require each configured histidine key to identify its residue in the exported PDB."""
+    import gemmi
+
+    targets = {
+        chain_id: (chain.sequence, [i for i, residue in enumerate(chain.sequence, 1) if residue == "H"])
+        for chain in chains if "H" in chain.sequence for chain_id in chain.chain_ids
+    }
+    if not targets:
+        return
+    structure = gemmi.read_structure(str(path))
+    if len(structure) != 1:
+        raise StructureParseError(f"Expected one receptor model in {path}")
+    for chain_id, (sequence, positions) in targets.items():
+        chain = structure[0].find_chain(chain_id)
+        residues = list(chain) if chain is not None else []
+        if gemmi.one_letter_code([residue.name for residue in residues]).upper() != sequence:
+            raise StructureParseError(f"Cannot map histidines: receptor chain {chain_id} differs from the declared sequence")
+        for position in positions:
+            residue = residues[position - 1]
+            matches = [item for item in residues if item.seqid.num == position and not item.seqid.icode.strip()]
+            if residue.seqid.num != position or residue.seqid.icode.strip() or len(matches) != 1:
+                raise StructureParseError(
+                    f"Histidine at sequence position {chain_id}:{position} has PDB residue ID {residue.seqid}; "
+                    "minimization requires a unique matching residue ID"
+                )

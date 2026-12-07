@@ -527,3 +527,117 @@ def test_one_engine_failing_marks_only_its_microstate(cofoldia_config, ensemble_
     assert list(failed) == ["phenol"] and failed["phenol"].startswith("prediction (boltz)")
     statuses = {row["microstate_id"]: row["status"] for row in _rows(result.paths["microstates"])}
     assert statuses["alanine_like"] == statuses["acetamide_ammonium"] == "completed"
+
+
+def test_cluster2_prefers_cofolded_member_of_mixed_cluster(cofoldia_config):
+    config = cofoldia_config(
+        clustering_post_docking={"settings": {
+            "criteria": {"ligand_rmsd_angstrom": 100, "interaction_similarity": None},
+            "representative": {"prefer": [{"column": "source", "values": ["gnina", "cofold"]}]},
+        }},
+    )
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    hypotheses = _rows(result.paths["hypotheses"])
+    mixed = [
+        row for row in hypotheses
+        if {"cofold", "gnina"} <= json.loads(row["cluster_support"])["source"].keys()
+    ]
+    assert mixed
+    assert all(row["source"] == "cofold" for row in mixed)
+
+
+def test_resume_after_alignment_content_changes(cofoldia_config):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    config = cofoldia_config()
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    msa = config.protein_chains[0].unpaired_msa_path
+    with msa.open("a") as handle:
+        handle.write(f">additional_homolog\n{SEQUENCE}\n")
+    resumed = CofoldiaWorkflow(config).run(job)
+    assert resumed.status == JobStatus.COMPLETED, resumed.metrics
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert state["phases"]["predict-openfold3"]["run_directory"].endswith("predict-openfold3-g2")
+
+
+def test_pose_input_fingerprint_tracks_coordinates_at_the_same_path(tmp_path):
+    from cadd_fold.cofoldia.workflow import _fingerprint, _pose_inputs
+
+    receptor = tmp_path / "receptor.pdb"
+    receptor.write_text("old coordinates")
+    manifest = tmp_path / "poses.csv"
+    manifest.write_text("receptor_file\nreceptor.pdb\n")
+    first = _fingerprint(_pose_inputs([manifest]))
+    receptor.write_text("new coordinates")
+    assert _fingerprint(_pose_inputs([manifest])) != first
+
+
+def test_minimization_outcome_requires_persistent_outputs_and_explicit_rejection(tmp_path):
+    from cadd_fold.cofoldia.workflow import _minimization_outcome
+
+    results = tmp_path / "results"
+    results.mkdir()
+    record = results / "result_record.json"
+    paths = {"result_record": str(record)}
+    for name in ("minimized_ligand", "minimized_protein", "minimized_complex", "diagnostics"):
+        path = results / name
+        path.write_text(name)
+        paths[name] = str(path)
+    child = {"status": "FAILED", "paths": paths}
+    record.write_text(json.dumps({"extra": {"strict_quality_failed": True, "retained_scratch": str(tmp_path)}}))
+    assert _minimization_outcome(child, results)["status"] == "failed"
+    record.write_text(json.dumps({"extra": {"strict_quality_failed": False}}))
+    assert _minimization_outcome(child, results)["status"] == "failed"
+    record.write_text(json.dumps({"extra": {"strict_quality_failed": True}}))
+    assert _minimization_outcome(child, results)["status"] == "quality_rejected"
+    Path(paths["minimized_complex"]).unlink()
+    assert _minimization_outcome({**child, "status": "COMPLETED"}, results)["status"] == "failed"
+
+
+def test_minimize_uses_an_exact_record_and_checks_histidine_numbering(cofoldia_config, tmp_path):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+    from cadd_fold.structures import StructureParseError, validate_histidine_numbering
+    from caddforge.core.molecule_files import iter_sdf_records
+
+    config = cofoldia_config()
+    workflow = CofoldiaWorkflow(config)
+    workflow.root = tmp_path
+    records = list(iter_sdf_records(config.ligands_path))
+    row = {"pose_file": str(config.ligands_path)}
+    for index in ("", "0", "-1", str(len(records) + 1)):
+        with pytest.raises(ValueError, match="source_record_index"):
+            workflow._single_record({**row, "source_record_index": index}, "pose")
+    selected = workflow._single_record({**row, "source_record_index": "2"}, "pose")
+    assert list(iter_sdf_records(selected)) == [records[1]]
+
+    from cadd_fold.predict.config import ProteinChain
+
+    receptor = tmp_path / "receptor.pdb"
+    receptor.write_text("ATOM      1  CA  HIS A  31       0.000   0.000   0.000  1.00  0.00           C\nEND\n")
+    with pytest.raises(StructureParseError, match="sequence position A:1"):
+        validate_histidine_numbering(receptor, [ProteinChain(chain_ids=["A"], sequence="H")])
+
+
+def test_chunk_slots_are_reused_only_after_a_graph_finishes(cofoldia_config, monkeypatch, tmp_path):
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+    from caddforge.core.job import Job
+
+    workflow = CofoldiaWorkflow(cofoldia_config())
+    parents = {}
+    waited = []
+
+    def wait(active, *, until_one_finishes):
+        assert until_one_finishes
+        waited.append([parent.id for parent in active])
+        return {active[0].id}
+
+    monkeypatch.setattr(workflow, "_wait", wait)
+    planned = [({"index": index}, None) for index in range(4)]
+    for (chunk, _), slots in workflow._limited_chunks(planned, parents, 2):
+        index = chunk["index"]
+        assert slots == 1
+        assert len(waited) == max(0, index - 1)
+        parents[index] = Job(id=str(index), tool_name="cofoldia", backend="slurm", run_directory=tmp_path / str(index))
+    assert waited == [["0", "1"], ["1", "2"]]

@@ -264,4 +264,3 @@ class OpenFold3Engine(BaseEngine):
             "runner": self.runner_settings(),
             "staged_msas": self.staged_msa_provenance(),
         }
-

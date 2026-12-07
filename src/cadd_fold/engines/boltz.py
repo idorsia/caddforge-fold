@@ -230,23 +230,25 @@ class BoltzEngine(BaseEngine):
     # ------------------------------------------------------------------ inputs
     def _csv_msas(self, request: ComplexRequest, root: Path) -> dict[int, Path]:
         """Boltz CSV alignments for a heteromer, one per entity (index in ``request.chains``)."""
+        if any(chain.unpaired_msa is None for chain in request.chains):
+            self.note_unsupported(
+                "cross-chain MSA pairing: an entity has no unpaired MSA; available alignments are used unpaired"
+            )
+            return {}
+        if any(chain.paired_msa is None for chain in request.chains):
+            raise EngineError("Paired MSAs must cover every entity of a heteromer or none")
         paired: dict[int, list[str]] = {}
         unpaired: dict[int, list[str]] = {}
         sources: dict[int, dict[str, str | None]] = {}
         for index, chain in enumerate(request.chains):
-            if chain.unpaired_msa is None:
-                return {}
+            assert chain.unpaired_msa is not None and chain.paired_msa is not None
             staged = self.stage_alignment(chain.unpaired_msa, chain.unpaired_msa_sha256, root, "unpaired",
                                           "unpaired.a3m")
             unpaired[index] = [sequence for _, sequence in read_a3m_records(staged)]
-            sources[index] = {"unpaired_sha256": chain.unpaired_msa_sha256, "paired_sha256": None}
-            if chain.paired_msa is not None:
-                staged_paired = self.stage_alignment(chain.paired_msa, chain.paired_msa_sha256, root, "paired",
-                                                     "paired.a3m")
-                paired[index] = [sequence for _, sequence in read_a3m_records(staged_paired)]
-                sources[index]["paired_sha256"] = chain.paired_msa_sha256
-        if paired and len(paired) != len(request.chains):
-            raise EngineError("Paired MSAs must cover every entity of a heteromer or none")
+            staged_paired = self.stage_alignment(chain.paired_msa, chain.paired_msa_sha256, root, "paired",
+                                                 "paired.a3m")
+            paired[index] = [sequence for _, sequence in read_a3m_records(staged_paired)]
+            sources[index] = {"unpaired_sha256": chain.unpaired_msa_sha256, "paired_sha256": chain.paired_msa_sha256}
         if len({len(rows) for rows in paired.values()}) > 1:
             raise EngineError(
                 "Paired MSAs of the entities have different row counts; rows would pair the wrong partners"

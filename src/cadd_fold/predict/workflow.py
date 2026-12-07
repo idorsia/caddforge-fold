@@ -354,6 +354,11 @@ class PredictWorkflow(Workflow):
             engine.prepare(engine_work, cache_root)
             env = self._engine_environment(environment, engine.environment_variables(engine_work), context)
             version = self._engine_version(engine, environment, env, engine_work)
+            if any(not request.use_msas and any(chain.paired_msa is not None for chain in request.chains)
+                   for request in requests):
+                engine.note_unsupported(
+                    "cross-chain MSA pairing: no unpaired alignments are available; single sequences are used"
+                )
             inputs = engine.write_inputs(requests, engine_root / "inputs")
             native_out.mkdir(parents=True, exist_ok=True)
             invocations = engine.invocations(environment, inputs, native_out)
