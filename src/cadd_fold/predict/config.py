@@ -70,6 +70,14 @@ class QCOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_posebusters: bool = Field(default=True, description="Run PoseBusters dock checks per pose.")
+    workers: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Parallel processes for chemistry mapping and QC of predicted poses on the prediction node; "
+            "default: the CPUs allocated to the job. 1 runs serially."
+        ),
+    )
 
 
 class PredictConfig(BaseConfig):

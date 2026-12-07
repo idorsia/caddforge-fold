@@ -50,7 +50,7 @@ def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
             "run_directory": root / "campaign",
             "registry_path": root / "registry.sqlite",
             "msa": {"on_missing": "fail"},
-            "prediction": {"chunk_size": 2, "qc": {"run_posebusters": False}},
+            "prediction": {"chunk_size": 2, "qc": {"run_posebusters": False, "workers": 1}},
             "docking": {"gnina": {"gnina_executable": str(gnina), "num_modes": 2}, "run_posebusters": False},
             "orchestration": {"poll_interval_seconds": 0.1},
         }
@@ -100,6 +100,10 @@ def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
     payload = yaml.safe_load(shown.output)
     assert set(payload) == set(CofoldiaConfig.model_fields)
     assert set(payload["docking"]["gnina"]) == set(GninaSettings.model_fields)
+    from cadd_fold.cofoldia.config import PhaseCompute
+
+    assert set(payload["prediction"]["engine_compute"]["openfold3"]) == set(PhaseCompute.model_fields)
+    assert payload["docking"]["compute"]["slurm_cpus_per_task"] == 8
     # Generated from GninaConfig: everything except BaseConfig and the bound inputs/box.
     assert "exhaustiveness" in payload["docking"]["gnina"] and "receptor_path" not in payload["docking"]["gnina"]
     assert set(GninaSettings.model_fields) < set(GninaConfig.model_fields)
@@ -132,7 +136,7 @@ def test_end_to_end_predict_cluster_dock_cluster(cofoldia_config, tmp_path):
     state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
     # Three microstates in chunks of two ligands -> two chunks; per-chunk downstream phases.
     assert [len(chunk["microstates"]) for chunk in state["chunks"]] == [2, 1]
-    assert {"predict", "cluster1-0000", "gnina-0000", "cluster2-0000", "cluster2-0001"} <= set(state["phases"])
+    assert {"predict-openfold3", "cluster1-0000", "gnina-0000", "cluster2-0000", "cluster2-0001"} <= set(state["phases"])
     hypotheses = _rows(result.paths["hypotheses"])
     out = Path(result.paths["hypotheses"]).parent
     for row in hypotheses:
@@ -171,9 +175,9 @@ def test_failed_docking_reduces_coverage_and_resume_reuses_completed_work(cofold
     assert all(item["reason"].startswith("docking") for item in failed.extra["failed_microstates"])
     assert Path(failed.paths["hypotheses"]).is_file()  # completed work is committed
     actions = {task.label: task.action for task in resume_inspect(job, config)}
-    assert actions["predict"] == "reuse completed phase"
+    assert actions["predict-openfold3"] == "reuse completed phase"
     assert actions["gnina-0000"] == "resubmit incomplete children"
-    predict_dirs = sorted(job.run_directory.glob("phases/predict/chunk_*/results/predict/usable_pose_manifest.csv"))
+    predict_dirs = sorted(job.run_directory.glob("phases/predict-openfold3/chunk_*/results/predict/usable_pose_manifest.csv"))
     stamps = [path.stat().st_mtime_ns for path in predict_dirs]
 
     monkeypatch.delenv("FAKE_GNINA_FAIL")
@@ -233,7 +237,7 @@ def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkey
     assert (tmp_path / "colabfold_calls.jsonl").read_text().splitlines() == searches  # no new search
     state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
     assert state["phases"]["msa"]["children"][0]["config"]["backend"] == "local"
-    provenance = json.loads(next(job.run_directory.glob("phases/predict/chunk_0000/results/predict/provenance.json")).read_text())
+    provenance = json.loads(next(job.run_directory.glob("phases/predict-openfold3/chunk_0000/results/predict/provenance.json")).read_text())
     assert provenance["reviewed_inputs"]["msa_manifest"]["path"].endswith("msa_manifest.json")
     # Docking disabled: hypotheses are the cluster #1 representatives.
     assert all(row["source"] == "cofold" for row in _rows(result.paths["hypotheses"]))
@@ -296,3 +300,47 @@ def test_phase_arrays_use_the_phase_compute_profile(cofoldia_config, monkeypatch
     assert captured["finalizer"].slurm_partition == "gpu" and captured["finalizer"].slurm_cpus_per_task == 8
     assert all(task.sbatch_options == ["--gres=gpu:1"] for task in captured["tasks"])
     assert captured["bulk"]["max_concurrent"] == 4 and len(captured["tasks"]) == 3
+
+
+def test_engine_compute_overrides_and_defaults(cofoldia_config, monkeypatch):
+    """Per-engine prediction profiles, unique engines and the GNINA CPU default."""
+    from cadd_fold.cofoldia import workflow as module
+
+    config = cofoldia_config()
+    assert config.docking.compute.slurm_cpus_per_task == 8
+    with pytest.raises(ValueError, match="unconfigured engines"):
+        cofoldia_config(prediction={"engine_compute": {"boltz": {"slurm_partition": "gpu"}}})
+    with pytest.raises(ValueError, match="Engine names must be unique"):
+        cofoldia_config(engines=[config.engines[0].model_dump(), config.engines[0].model_dump()])
+    with pytest.raises(ValueError, match="must request a GPU"):
+        cofoldia_config(backend="slurm", prediction={"compute": {"sbatch_options": ["--gres=gpu:1"]},
+                                                     "engine_compute": {"openfold3": {"sbatch_options": ["--mem=8G"]}}})
+
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_submit(parent, tasks, finalizer, **kwargs):
+        captured.update(parent=parent, finalizer=finalizer.config, tasks=[task.config for task in tasks])
+        raise Stop
+
+    monkeypatch.setattr(module, "submit_task_graph", fake_submit)
+    config = cofoldia_config(
+        backend="slurm", slurm_partition="cpu",
+        prediction={"chunk_size": 2, "qc": {"run_posebusters": False, "workers": 1},
+                    "compute": {"slurm_partition": "gpu", "slurm_time": "01:00:00", "sbatch_options": ["--gres=gpu:1"]},
+                    "engine_compute": {"openfold3": {"slurm_cpus_per_task": 16,
+                                                     "sbatch_options": ["--gres=gpu:1", "--mem=64G"]}}},
+    )
+    workflow = module.CofoldiaWorkflow(config)
+    job = workflow.prepare_job()
+    with pytest.raises(Stop):
+        module.CofoldiaWorkflow.run.__wrapped__(workflow, job, context=None)
+    # One prediction phase per engine, with the engine's merged profile.
+    assert captured["parent"].metadata["cofoldia_phase"] == "predict-openfold3"
+    assert Path(captured["parent"].run_directory).name == "predict-openfold3"
+    finalizer = captured["finalizer"]
+    assert (finalizer.slurm_partition, finalizer.slurm_time, finalizer.slurm_cpus_per_task) == ("gpu", "01:00:00", 16)
+    assert finalizer.sbatch_options == ["--gres=gpu:1", "--mem=64G"]
+    assert all(len(task.engines) == 1 and task.engines[0].engine == "openfold3" for task in captured["tasks"])

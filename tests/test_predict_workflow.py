@@ -165,7 +165,7 @@ def test_unsupported_engine_version_fails(predict_config, predict_inputs):
 
 def test_posebusters_runs_on_mapped_pose(monkeypatch, predict_config):
     monkeypatch.setenv("FAKE_OF3_SKIP_QUERY", "q00001,q00002")
-    config = predict_config(qc={"run_posebusters": True})
+    config = predict_config(qc={"run_posebusters": True, "workers": 1})
     _, result = _run(config)
     qc_rows = [json.loads((result.paths["predictions_dir"] / r["qc_file"]).read_text()) for r in _rows(result.paths["pose_manifest"])]
     assert qc_rows and all(q["checks"].get("mol_pred_loaded") is True for q in qc_rows)
@@ -222,6 +222,19 @@ def test_config_validation():
     assert config.ligand_chain_id() == "Y"
 
 
+def test_parallel_pose_qc_matches_serial(predict_config, tmp_path):
+    """Spawned QC workers produce the same manifest rows and order as serial QC."""
+    serial = _rows(_run(predict_config(run_directory=tmp_path / "serial"))[1].paths["pose_manifest"])
+    config = predict_config(run_directory=tmp_path / "parallel", qc={"run_posebusters": False, "workers": 3})
+    parallel = _rows(_run(config)[1].paths["pose_manifest"])
+    assert len(serial) == 6
+    assert [row["pose_id"] for row in parallel] == [row["pose_id"] for row in serial]
+    ignored = {"engine_version"}
+    assert [{k: v for k, v in row.items() if k not in ignored} for row in parallel] == [
+        {k: v for k, v in row.items() if k not in ignored} for row in serial
+    ]
+
+
 def test_one_failing_pose_keeps_the_manifest(monkeypatch, predict_config):
     import cadd_fold.predict.workflow as module
 
@@ -260,7 +273,7 @@ def test_infrastructure_errors_reduce_coverage(monkeypatch, predict_config, targ
         return original(*args, **kwargs)
 
     monkeypatch.setattr(module, target, failing)
-    _, result = _run(predict_config(qc={"run_posebusters": target == "classify"}))
+    _, result = _run(predict_config(qc={"run_posebusters": target == "classify", "workers": 1}))
     states = {row["microstate_id"]: row for row in _rows(result.paths["microstates"])}
     assert states["phenol"]["execution_complete"] == "0"
     assert result.status == JobStatus.FAILED

@@ -280,11 +280,11 @@ class CofoldiaWorkflow(Workflow):
             prediction = self._prediction_phase(msa_manifest)
             chunk_outcomes = self._prediction_outcomes(prediction, failures)
             cluster1 = self._cluster_phase("cluster1", self.config.clustering_pre_docking, chunk_outcomes,
-                                           lambda chunk: [chunk["usable_manifest"]], failures, prefix="c1")
+                                           lambda chunk: list(chunk["usable_manifests"]), failures, prefix="c1")
             docking = self._docking_phase(chunk_outcomes, cluster1, failures)
 
             def cluster2_inputs(chunk: dict[str, Any]) -> list[str]:
-                manifests = [chunk["usable_manifest"]]
+                manifests = list(chunk["usable_manifests"])
                 docked = docking.get(chunk["index"])
                 if docked and _has_rows(Path(docked)):
                     manifests.append(docked)
@@ -358,59 +358,78 @@ class CofoldiaWorkflow(Workflow):
         report_stage("prediction", summary=f"Cofolding {len(self.state['microstates'])} microstates")
         prediction = self.config.prediction
         on_missing = "single_sequence" if self.config.msa.on_missing == "single_sequence" else "fail"
-        specs = []
-        for chunk in self.state["chunks"]:
-            config = PredictConfig.model_validate(
-                {
-                    "protein_chains": [c.model_dump(mode="json") for c in self.config.protein_chains],
-                    "ligands_path": chunk["ligands_path"],
-                    "ligand_id_property": self.config.ligand_id_property,
-                    "pocket_residues": list(self.config.pocket_residues),
-                    "engines": [e.model_dump(mode="json") for e in self.config.engines],
-                    "msa_manifest_path": str(msa_manifest) if msa_manifest else None,
-                    "msa": {"on_missing": on_missing},
-                    "qc": prediction.qc.model_dump(mode="json"),
-                    "environment_cache_dir": self.config.environment_cache_dir,
-                    "keep_engine_outputs": prediction.keep_engine_outputs,
-                    "allow_partial_ensemble": self.config.campaign.allow_partial_ensemble,
-                    # Fatal-QC-only chunks are scientific outcomes, not work to retry.
-                    "fail_without_usable_pose": False,
-                    **self.config.phase_runtime(prediction.compute),
-                }
-            )
-            specs.append(ChildSpec(f"chunk_{chunk['index']:04d}", "fold/predict", config, {"chunk": chunk["index"]}))
-        parent = self._phase("predict", specs, collect_children, prediction.compute,
-                             max_concurrent=prediction.max_concurrent)
-        self._wait([parent])
-        return self._phase_record(parent)
+        parents: dict[str, Job] = {}
+        # One phase per engine: engines need their own environment, model load and
+        # (possibly) GPU profile, and core submits a phase's array with one profile.
+        for engine in self.config.engines:
+            compute = prediction.engine_profile(engine.engine)
+            specs = []
+            for chunk in self.state["chunks"]:
+                config = PredictConfig.model_validate(
+                    {
+                        "protein_chains": [c.model_dump(mode="json") for c in self.config.protein_chains],
+                        "ligands_path": chunk["ligands_path"],
+                        "ligand_id_property": self.config.ligand_id_property,
+                        "pocket_residues": list(self.config.pocket_residues),
+                        "engines": [engine.model_dump(mode="json")],
+                        "msa_manifest_path": str(msa_manifest) if msa_manifest else None,
+                        "msa": {"on_missing": on_missing},
+                        "qc": prediction.qc.model_dump(mode="json"),
+                        "environment_cache_dir": self.config.environment_cache_dir,
+                        "keep_engine_outputs": prediction.keep_engine_outputs,
+                        "allow_partial_ensemble": self.config.campaign.allow_partial_ensemble,
+                        # Fatal-QC-only chunks are scientific outcomes, not work to retry.
+                        "fail_without_usable_pose": False,
+                        **self.config.phase_runtime(compute),
+                    }
+                )
+                specs.append(ChildSpec(f"chunk_{chunk['index']:04d}", "fold/predict", config,
+                                       {"chunk": chunk["index"], "engine": engine.engine}))
+            parents[engine.engine] = self._phase(_predict_phase_name(engine.engine), specs, collect_children,
+                                                 compute, max_concurrent=prediction.max_concurrent)
+        self._wait(list(parents.values()))
+        return {engine: self._phase_record(parent) for engine, parent in parents.items()}
 
-    def _prediction_outcomes(self, record: dict[str, Any], failures: dict[str, str]) -> list[dict[str, Any]]:
-        """Per chunk: usable manifest and executed microstates (Case A coverage)."""
-        by_key = {child["key"]: child for child in record["children"]}
-        failed_preparation = {item["key"]: item["error"] for item in self.state["phases"]["predict"].get("preparation_failures", [])}
+    def _prediction_outcomes(self, records: dict[str, dict[str, Any]], failures: dict[str, str]) -> list[dict[str, Any]]:
+        """Per chunk: usable manifests of every engine and executed microstates (Case A coverage).
+
+        A microstate is executed only if every engine executed it (each engine's
+        ``allow_partial_ensemble`` rule applies to its own members).
+        """
         outcomes = []
+        per_engine = {}
+        for engine, record in records.items():
+            entry = self.state["phases"][_predict_phase_name(engine)]
+            per_engine[engine] = (
+                {child["key"]: child for child in record["children"]},
+                {item["key"]: item["error"] for item in entry.get("preparation_failures", [])},
+            )
         for chunk in self.state["chunks"]:
             key = f"chunk_{chunk['index']:04d}"
-            child = by_key.get(key, {})
-            paths = child.get("paths", {})
-            microstates_csv = paths.get("microstates")
-            executed: dict[str, bool] = {}
-            if microstates_csv and Path(microstates_csv).is_file():
-                with Path(microstates_csv).open(newline="", encoding="utf-8") as handle:
-                    for row in csv.DictReader(handle):
-                        ok = row["execution_complete"] in {"1", "True", "true"} or (
-                            self.config.campaign.allow_partial_ensemble and int(row["produced_members"] or 0) > 0
-                        )
-                        executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
-            reason = failed_preparation.get(key) or child.get("error") or "prediction chunk produced no result"
-            for microstate_id in chunk["microstates"]:
-                if not executed.get(microstate_id, False):
-                    failures.setdefault(microstate_id, f"prediction: {reason}")
-            usable = paths.get("usable_pose_manifest")
+            usable_manifests: list[str] = []
+            for engine, (by_key, failed_preparation) in per_engine.items():
+                child = by_key.get(key, {})
+                paths = child.get("paths", {})
+                microstates_csv = paths.get("microstates")
+                executed: dict[str, bool] = {}
+                if microstates_csv and Path(microstates_csv).is_file():
+                    with Path(microstates_csv).open(newline="", encoding="utf-8") as handle:
+                        for row in csv.DictReader(handle):
+                            ok = row["execution_complete"] in {"1", "True", "true"} or (
+                                self.config.campaign.allow_partial_ensemble and int(row["produced_members"] or 0) > 0
+                            )
+                            executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
+                reason = failed_preparation.get(key) or child.get("error") or "prediction chunk produced no result"
+                for microstate_id in chunk["microstates"]:
+                    if not executed.get(microstate_id, False):
+                        failures.setdefault(microstate_id, f"prediction ({engine}): {reason}")
+                usable = paths.get("usable_pose_manifest")
+                if usable and _has_rows(Path(usable)):
+                    usable_manifests.append(usable)
             outcomes.append(
                 {
                     "index": chunk["index"],
-                    "usable_manifest": usable if usable and _has_rows(Path(usable)) else None,
+                    "usable_manifests": usable_manifests,
                     "microstates": chunk["microstates"],
                     "ligands_path": chunk["ligands_path"],
                 }
@@ -435,7 +454,7 @@ class CofoldiaWorkflow(Workflow):
         report_stage(name, summary=f"Joint receptor-ligand clustering ({name})")
         parents = {}
         for chunk in chunks:
-            if chunk["usable_manifest"] is None:
+            if not chunk["usable_manifests"]:
                 continue
             manifests = inputs(chunk)
             group = f"{name}-{chunk['index']:04d}"
@@ -484,20 +503,21 @@ class CofoldiaWorkflow(Workflow):
         report_stage("docking", summary="GNINA docking of cluster representatives")
         planned = []
         for chunk in chunks:
-            if chunk["usable_manifest"] is None:
+            if not chunk["usable_manifests"]:
                 continue
             if self.config.clustering_pre_docking.enabled:
-                manifest = cluster1.get(chunk["index"], {}).get("representatives_manifest")
+                manifests = [cluster1.get(chunk["index"], {}).get("representatives_manifest")]
             else:
-                manifest = chunk["usable_manifest"]
-            if manifest and Path(manifest).is_file():
-                planned.append((chunk, Path(manifest)))
+                manifests = list(chunk["usable_manifests"])
+            manifests = [Path(path) for path in manifests if path and Path(path).is_file()]
+            if manifests:
+                planned.append((chunk, manifests))
         # Concurrency limits apply per bulk submission: share the phase-wide limit.
         share = max(1, docking.max_concurrent // max(1, len(planned))) if docking.max_concurrent else None
         parents = {}
-        for chunk, manifest in planned:
+        for chunk, manifests in planned:
             specs, preparation = [], []
-            for row in _rows(manifest):
+            for manifest, row in ((path, row) for path in manifests for row in _rows(path)):
                 metadata = {
                     "parent_pose_id": row["pose_id"],
                     "microstate_id": row["microstate_id"],
@@ -507,14 +527,19 @@ class CofoldiaWorkflow(Workflow):
                     "ligand_id_property": self.config.ligand_id_property,
                 }
                 key = safe_identifier(row["pose_id"])
+                runtime = self.config.phase_runtime(docking.compute)
+                gnina_settings = docking.gnina.model_dump(mode="json")
+                if gnina_settings.get("cpu") is None and runtime["backend"] == "slurm":
+                    # GNINA's auto-detection sees every core of the node, not the allocation.
+                    gnina_settings["cpu"] = runtime["slurm_cpus_per_task"]
                 try:
                     config = GninaConfig.model_validate(
                         {
-                            **docking.gnina.model_dump(mode="json"),
+                            **gnina_settings,
                             "receptor_path": _resolve(manifest, row["receptor_file"]),
                             "ligand_path": self.root / "inputs" / "microstates" / f"{safe_identifier(row['microstate_id'])}.sdf",
                             "autobox_ligand_path": _resolve(manifest, row["pose_file"]),
-                            **self.config.phase_runtime(docking.compute),
+                            **runtime,
                         }
                     )
                 except Exception as error:  # noqa: BLE001 - isolate one representative, as Inducia does
@@ -523,7 +548,7 @@ class CofoldiaWorkflow(Workflow):
                 specs.append(ChildSpec(key, "docking/gnina", config, metadata))
             parents[chunk["index"]] = self._phase(
                 f"gnina-{chunk['index']:04d}", specs, collect_docking, docking.compute,
-                inputs=[manifest], max_concurrent=share, preparation_failures=preparation,
+                inputs=manifests, max_concurrent=share, preparation_failures=preparation,
                 options={"run_posebusters": docking.run_posebusters},
             )
         self._wait(list(parents.values()))
@@ -746,10 +771,13 @@ class CofoldiaWorkflow(Workflow):
                 rows = _rows(Path(source)) if source and Path(source).is_file() else []
                 stage = "cluster1"
             else:
-                source = chunk["usable_manifest"]
-                rows = _rows(Path(source)) if source else []
+                rows = []
+                for manifest in chunk["usable_manifests"]:
+                    rows.extend({**row, "_source": manifest} for row in _rows(Path(manifest)))
+                source = None
                 stage = "prediction"
             for row in rows:
+                row_source = Path(row.pop("_source", None) or source)
                 record = {column: row.get(column, "") for column in HYPOTHESIS_COLUMNS}
                 if stage == "cluster2":
                     record["cluster_post_docking_id"] = row.get("cluster_id", "")
@@ -759,7 +787,7 @@ class CofoldiaWorkflow(Workflow):
                 record["cluster_pre_docking_id"] = c1_of.get(row["pose_id"]) or c1_of.get(lineage, "")
                 for column in PATH_COLUMNS:
                     value = row.get(column, "")
-                    record[column] = os.path.relpath(_resolve(Path(source), value), output) if value else ""
+                    record[column] = os.path.relpath(_resolve(row_source, value), output) if value else ""
                 record["source_record_index"] = row.get("source_record_index", "")
                 hypotheses.append(record)
         counts = Counter(row["microstate_id"] for row in hypotheses)
@@ -863,6 +891,11 @@ def _failed_cluster_microstates(membership: str | None) -> set[str] | None:
 def _terminated(record: str) -> str:
     text = record.rstrip("\r\n")
     return text + "\n" if text.endswith("$$$$") else text + "\n$$$$\n"
+
+
+def _predict_phase_name(engine: str) -> str:
+    """Phase (and directory) name of one engine's prediction graph."""
+    return f"predict-{safe_identifier(engine)}"
 
 
 def _has_rows(path: Path) -> bool:

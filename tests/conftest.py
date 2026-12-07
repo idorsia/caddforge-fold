@@ -235,7 +235,8 @@ def predict_config(predict_inputs):
             "environment_cache_dir": root / "env-cache",
             "run_directory": root / "run",
             "registry_path": root / "registry.sqlite",
-            "qc": {"run_posebusters": False},
+            # Serial by default so monkeypatched module functions apply; see the parallel test.
+            "qc": {"run_posebusters": False, "workers": 1},
         }
         values.update(overrides)
         return PredictConfig.model_validate(values)

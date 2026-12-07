@@ -170,17 +170,42 @@ class MSAPhase(BaseModel):
 
 
 class PredictionPhase(BaseModel):
-    """fold/predict chunks (one model load per engine and chunk)."""
+    """fold/predict jobs: one per engine and chunk (one model load per job)."""
 
     model_config = ConfigDict(extra="forbid")
 
     chunk_size: int = Field(
-        default=50, ge=1, description="Microstates per prediction job (microstates of one ligand stay together)."
+        default=50,
+        ge=1,
+        description=(
+            "Microstates per prediction job (microstates of one ligand stay together). Every job pays "
+            "the engine's fixed start-up (environment, checkpoint, model load), so very small chunks "
+            "spend most GPU time on start-up; size chunks to the GPUs available."
+        ),
     )
     qc: QCOptions = Field(default_factory=QCOptions)
     keep_engine_outputs: bool = Field(default=True, description="Publish native engine outputs.")
     compute: PhaseCompute = Field(default_factory=PhaseCompute)
-    max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent prediction array tasks.")
+    engine_compute: dict[str, PhaseCompute] = Field(  # type: ignore[valid-type]
+        default_factory=dict,
+        description=(
+            "Per-engine compute overrides keyed by engine name. Set fields replace prediction.compute "
+            "fields; non-empty sbatch_options replace prediction.compute.sbatch_options."
+        ),
+    )
+    max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent prediction array tasks per engine.")
+
+    def engine_profile(self, engine: str) -> BaseModel:
+        """Effective compute of one engine's prediction jobs."""
+        override = self.engine_compute.get(engine)
+        if override is None:
+            return self.compute
+        values = self.compute.model_dump()
+        values.update({name: value for name, value in override.model_dump().items()
+                       if name != "sbatch_options" and value is not None})
+        if override.sbatch_options:
+            values["sbatch_options"] = list(override.sbatch_options)
+        return PhaseCompute.model_validate(values)
 
 
 class ClusteringPhase(BaseModel):
@@ -202,7 +227,13 @@ class DockingPhase(BaseModel):
     gnina: GninaSettings = Field(default_factory=GninaSettings)  # type: ignore[valid-type]
     run_posebusters: bool = Field(default=True, description="PoseBusters QC of docked poses.")
     max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent GNINA array tasks.")
-    compute: PhaseCompute = Field(default_factory=PhaseCompute)
+    compute: PhaseCompute = Field(  # type: ignore[valid-type]
+        default_factory=lambda: PhaseCompute(slurm_cpus_per_task=8),
+        description=(
+            "GNINA task compute (8 CPUs by default, matching GNINA's default exhaustiveness of 8). "
+            "With docking.gnina.cpu unset, GNINA uses the allocated CPUs."
+        ),
+    )
 
 
     @model_validator(mode="after")
@@ -247,6 +278,12 @@ class CofoldiaConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate(self) -> CofoldiaConfig:
+        engine_names = [engine.engine for engine in self.engines]
+        if len(set(engine_names)) != len(engine_names):
+            raise ValueError("Engine names must be unique (each engine runs as its own prediction jobs)")
+        unknown = sorted(set(self.prediction.engine_compute) - set(engine_names))
+        if unknown:
+            raise ValueError(f"prediction.engine_compute names unconfigured engines: {', '.join(unknown)}")
         chain_ids = [chain_id for chain in self.protein_chains for chain_id in chain.chain_ids]
         if len(set(chain_ids)) != len(chain_ids):
             raise ValueError("Protein chain ids must be unique")
@@ -256,7 +293,8 @@ class CofoldiaConfig(BaseConfig):
             if chain_id not in lengths or not 1 <= position <= lengths[chain_id]:
                 raise ValueError(f"Pocket residue {residue!r} is outside the declared chains")
         for name, compute, cpu_only in (
-            ("prediction", self.prediction.compute, False),
+            *((f"prediction.engine_compute[{engine.engine}]", self.prediction.engine_profile(engine.engine), False)
+              for engine in self.engines),
             ("msa", self.msa.compute, True),
             ("clustering_pre_docking", self.clustering_pre_docking.compute, True),
             ("clustering_post_docking", self.clustering_post_docking.compute, True),
@@ -264,9 +302,9 @@ class CofoldiaConfig(BaseConfig):
         ):
             gpu = any(_GPU_OPTION.match(option.strip()) for option in compute.sbatch_options)
             backend = compute.backend or self.backend
-            if name == "prediction" and backend == "slurm" and not gpu:
+            if name.startswith("prediction") and backend == "slurm" and not gpu:
                 raise ValueError(
-                    "prediction.compute.sbatch_options must request a GPU (for example --gres=gpu:1) on Slurm"
+                    f"{name}: prediction sbatch_options must request a GPU (for example --gres=gpu:1) on Slurm"
                 )
             if cpu_only and gpu:
                 raise ValueError(f"{name}.compute requests a GPU but the phase is configured for CPU")
@@ -319,6 +357,10 @@ class CofoldiaConfig(BaseConfig):
                         uniref=DatabaseSelection(name="uniref30"),
                         environmental=DatabaseSelection(name="colabfold_envdb"),
                     ),
+                ).model_dump(mode="json"),
+                # An empty override (inherits prediction.compute) keeps the per-engine fields visible.
+                "prediction": PredictionPhase(
+                    engine_compute={"openfold3": PhaseCompute()}  # type: ignore[call-arg]
                 ).model_dump(mode="json"),
             }
         )

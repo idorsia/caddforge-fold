@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
+import os
 import shutil
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,7 +198,8 @@ class PredictWorkflow(Workflow):
                 self._run_engine(settings, record, requests, work, output, cache_root, context, run_dir)
                 for settings, record in zip(self.config.engines, reviewed["engines"])
             ]
-            rows = self._process(runs, requests, output)
+            workers = self.config.qc.workers or context.cpus_per_task
+            rows = self._process(runs, requests, output, workers)
             microstate_rows, metrics, extra, status = self._outcome(runs, requests, rows)
             write_pose_manifests(commit, rows, allow_partial_ensemble=self.config.allow_partial_ensemble)
             write_csv(commit / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
@@ -376,123 +380,41 @@ class PredictWorkflow(Workflow):
         return version
 
     # ------------------------------------------------------------------ poses
-    def _process(self, runs: list[_EngineRun], requests: list[ComplexRequest], output: Path) -> list[dict[str, Any]]:
-        by_query = {request.query_id: request for request in requests}
-        total = sum(len(run.predictions) for run in runs)
-        report_stage("poses", total=total, unit="poses", summary="Mapping chemistry and running QC")
-        protein_ids = [chain_id for chain in self.config.protein_chains for chain_id in chain.chain_ids]
-        expected = {chain_id: chain.sequence for chain in self.config.protein_chains for chain_id in chain.chain_ids}
-        rows: list[dict[str, Any]] = []
-        for run in runs:
-            for prediction in run.predictions:
-                rows.append(self._pose(run, prediction, by_query[prediction.query_id], protein_ids, expected, output))
-                report_advance(len(rows))
-        return rows
+    def _process(
+        self, runs: list[_EngineRun], requests: list[ComplexRequest], output: Path, workers: int
+    ) -> list[dict[str, Any]]:
+        """Map chemistry and run QC for every pose, in parallel processes when ``workers > 1``.
 
-    def _pose(
-        self,
-        run: _EngineRun,
-        prediction: RawPrediction,
-        request: ComplexRequest,
-        protein_ids: list[str],
-        expected: dict[str, str],
-        output: Path,
-    ) -> dict[str, Any]:
-        """Assess one pose.
-
-        Scientific rejections (identity mismatches) become ``fatal`` QC results.
-        Infrastructure failures (copy, unreadable engine output, export, QC
-        invocation) are execution errors: the pose is ``not_assessed`` and the
-        member counts as missing for execution coverage.
+        Rows keep the engine/prediction order regardless of completion order. Poses are
+        already on node-local scratch, so workers read local files only.
         """
-        microstate = request.microstate
-        engine_id = run.engine.engine_id
-        pose_id = f"{microstate.microstate_id}__{engine_id}__seed{prediction.seed}__sample{prediction.sample}"
-        directory = output / "poses" / engine_id / microstate.microstate_id / pose_id
-        directory.mkdir(parents=True, exist_ok=True)
-        complex_file, receptor_file = directory / "complex.cif", directory / "receptor.pdb"
-        pose_file = directory / "ligand.sdf"
-        fatal: list[str] = []
-        atom_map: dict[int, int] = {}
-        notes: dict[str, Any] = {}
-        execution_error = ""
-        qc: QCOutcome | None = None
-        stage = "copy"
-        try:
-            copy_verified(prediction.structure_path, complex_file)
-            stage = "read"
-            predicted = read_complex(complex_file, protein_chains=protein_ids, ligand_chain=request.ligand_chain)
-            fatal.extend(
-                f"receptor_sequence_mismatch:{chain_id}"
-                for chain_id, sequence in expected.items()
-                if predicted.protein_sequences.get(chain_id) != sequence
-            )
-            stage = "receptor_export"
-            write_receptor_pdb(complex_file, receptor_file, ligand_chain=request.ligand_chain)
-            stage = "mapping"
-            mapping = map_prediction(microstate, predicted.ligand_elements, predicted.ligand_coordinates)
-            fatal.extend(mapping.fatal)
-            atom_map, notes = mapping.atom_map, mapping.notes
-            if mapping.molecule is not None:
-                stage = "pose_export"
-                self._write_pose(mapping.molecule, pose_file, pose_id, microstate, engine_id, prediction)
-            stage = "qc"
-            qc = classify(
-                fatal=fatal,
-                pose_path=pose_file if pose_file.is_file() else None,
-                receptor_path=receptor_file,
-                run_posebusters=self.config.qc.run_posebusters,
-            )
-        except StructureParseError as error:
-            execution_error = f"engine_output_unreadable: {error}"
-        except Exception as error:
-            logger.exception("Execution error in stage %s for pose %s", stage, pose_id)
-            execution_error = f"{stage}: {type(error).__name__}: {error}"
-        if execution_error:
-            pose_file.unlink(missing_ok=True)
-            qc = QCOutcome("not_assessed")
-        assert qc is not None
-        atomic_write_json(
-            directory / "atom_map.json",
-            {"authoritative_heavy_atom_to_predicted_atom": {str(k): v for k, v in atom_map.items()}, "chemistry": notes},
-        )
-        atomic_write_json(directory / "confidence.json", {"engine": engine_id, "native": prediction.confidence})
-        atomic_write_json(
-            directory / "qc.json",
-            {"qc_class": qc.qc_class, "flags": qc.flags, "checks": qc.checks, "execution_error": execution_error},
-            default=str,
-        )
-
-        def relative(path: Path) -> str:
-            return str(path.relative_to(output)) if path.is_file() else ""
-
-        return {
-            "pose_id": pose_id,
-            "parent_id": "",
-            "ligand_id": microstate.ligand_id,
-            "microstate_id": microstate.microstate_id,
-            "source": "cofold",
-            "engine": engine_id,
-            "engine_version": run.version,
-            "seed": prediction.seed,
-            "sample": prediction.sample,
-            "qc_class": qc.qc_class,
-            "qc_flags": qc.flags,
-            "execution_error": execution_error,
-            "ensemble_complete": False,
-            "native_ranking_metric": f"{engine_id}_{prediction.ranking_metric}" if prediction.ranking_metric else "",
-            "native_ranking_score": prediction.ranking_score,
-            "native_confidence_file": relative(directory / "confidence.json"),
-            "pose_file": relative(pose_file),
-            "source_record_index": 1 if pose_file.is_file() else "",
-            "receptor_file": relative(receptor_file),
-            "complex_file": relative(complex_file),
-            "atom_map_file": relative(directory / "atom_map.json"),
-            "qc_file": relative(directory / "qc.json"),
-            "authoritative_ligand_file": "inputs/ligands.sdf",
-            "authoritative_record_index": microstate.record_index,
-            "_query_id": prediction.query_id,
-        }
+        by_query = {request.query_id: request for request in requests}
+        protein_ids = tuple(chain_id for chain in self.config.protein_chains for chain_id in chain.chain_ids)
+        expected = {chain_id: chain.sequence for chain in self.config.protein_chains for chain_id in chain.chain_ids}
+        tasks = [
+            _PoseTask(run.engine.engine_id, run.version, prediction, by_query[prediction.query_id], protein_ids,
+                      expected, output, self.config.qc.run_posebusters)
+            for run in runs
+            for prediction in run.predictions
+        ]
+        workers = max(1, min(workers, len(tasks)))
+        report_stage("poses", total=len(tasks), unit="poses",
+                     summary=f"Mapping chemistry and running QC ({workers} process{'es' if workers > 1 else ''})")
+        if workers == 1:
+            rows = []
+            for task in tasks:
+                rows.append(_assess_pose(task))
+                report_advance(len(rows))
+            return rows
+        results: list[dict[str, Any] | None] = [None] * len(tasks)
+        # spawn: the job process runs logging/heartbeat threads that must not be forked.
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_pose_worker_init) as pool:
+            futures = {pool.submit(_assess_pose, task): index for index, task in enumerate(tasks)}
+            for done, future in enumerate(as_completed(futures), start=1):
+                results[futures[future]] = future.result()
+                report_advance(done)
+        return [row for row in results if row is not None]
 
     @staticmethod
     def _write_pose(molecule, path: Path, pose_id: str, microstate: Microstate, engine_id: str, prediction: RawPrediction) -> None:
@@ -705,3 +627,122 @@ def _reviewed_checkpoint_digest(settings: OpenFold3Settings) -> str:
     if sidecar.is_file():
         return sidecar.read_text(encoding="utf-8").split()[0].lower()
     return file_sha256(Path(settings.checkpoint_path))
+
+
+@dataclass(frozen=True)
+class _PoseTask:
+    """Picklable inputs for assessing one predicted pose in a worker process."""
+
+    engine_id: str
+    version: str
+    prediction: RawPrediction
+    request: ComplexRequest
+    protein_ids: tuple[str, ...]
+    expected: dict[str, str]
+    output: Path
+    run_posebusters: bool
+
+
+def _pose_worker_init() -> None:
+    """Keep each QC process single-threaded; the pool provides the parallelism."""
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "1"
+
+
+def _assess_pose(task: _PoseTask) -> dict[str, Any]:
+    """Assess one pose.
+
+    Scientific rejections (identity mismatches) become ``fatal`` QC results.
+    Infrastructure failures (copy, unreadable engine output, export, QC
+    invocation) are execution errors: the pose is ``not_assessed`` and the
+    member counts as missing for execution coverage.
+    """
+    prediction, request, output = task.prediction, task.request, task.output
+    microstate = request.microstate
+    engine_id = task.engine_id
+    pose_id = f"{microstate.microstate_id}__{engine_id}__seed{prediction.seed}__sample{prediction.sample}"
+    directory = output / "poses" / engine_id / microstate.microstate_id / pose_id
+    directory.mkdir(parents=True, exist_ok=True)
+    complex_file, receptor_file = directory / "complex.cif", directory / "receptor.pdb"
+    pose_file = directory / "ligand.sdf"
+    fatal: list[str] = []
+    atom_map: dict[int, int] = {}
+    notes: dict[str, Any] = {}
+    execution_error = ""
+    qc: QCOutcome | None = None
+    stage = "copy"
+    try:
+        copy_verified(prediction.structure_path, complex_file)
+        stage = "read"
+        predicted = read_complex(complex_file, protein_chains=list(task.protein_ids), ligand_chain=request.ligand_chain)
+        fatal.extend(
+            f"receptor_sequence_mismatch:{chain_id}"
+            for chain_id, sequence in task.expected.items()
+            if predicted.protein_sequences.get(chain_id) != sequence
+        )
+        stage = "receptor_export"
+        write_receptor_pdb(complex_file, receptor_file, ligand_chain=request.ligand_chain)
+        stage = "mapping"
+        mapping = map_prediction(microstate, predicted.ligand_elements, predicted.ligand_coordinates)
+        fatal.extend(mapping.fatal)
+        atom_map, notes = mapping.atom_map, mapping.notes
+        if mapping.molecule is not None:
+            stage = "pose_export"
+            PredictWorkflow._write_pose(mapping.molecule, pose_file, pose_id, microstate, engine_id, prediction)
+        stage = "qc"
+        qc = classify(
+            fatal=fatal,
+            pose_path=pose_file if pose_file.is_file() else None,
+            receptor_path=receptor_file,
+            run_posebusters=task.run_posebusters,
+        )
+    except StructureParseError as error:
+        execution_error = f"engine_output_unreadable: {error}"
+    except Exception as error:
+        logger.exception("Execution error in stage %s for pose %s", stage, pose_id)
+        execution_error = f"{stage}: {type(error).__name__}: {error}"
+    if execution_error:
+        pose_file.unlink(missing_ok=True)
+        qc = QCOutcome("not_assessed")
+    assert qc is not None
+    atomic_write_json(
+        directory / "atom_map.json",
+        {"authoritative_heavy_atom_to_predicted_atom": {str(k): v for k, v in atom_map.items()}, "chemistry": notes},
+    )
+    atomic_write_json(directory / "confidence.json", {"engine": engine_id, "native": prediction.confidence})
+    atomic_write_json(
+        directory / "qc.json",
+        {"qc_class": qc.qc_class, "flags": qc.flags, "checks": qc.checks, "execution_error": execution_error},
+        default=str,
+    )
+
+    def relative(path: Path) -> str:
+        return str(path.relative_to(output)) if path.is_file() else ""
+
+    return {
+        "pose_id": pose_id,
+        "parent_id": "",
+        "ligand_id": microstate.ligand_id,
+        "microstate_id": microstate.microstate_id,
+        "source": "cofold",
+        "engine": engine_id,
+        "engine_version": task.version,
+        "seed": prediction.seed,
+        "sample": prediction.sample,
+        "qc_class": qc.qc_class,
+        "qc_flags": qc.flags,
+        "execution_error": execution_error,
+        "ensemble_complete": False,
+        "native_ranking_metric": f"{engine_id}_{prediction.ranking_metric}" if prediction.ranking_metric else "",
+        "native_ranking_score": prediction.ranking_score,
+        "native_confidence_file": relative(directory / "confidence.json"),
+        "pose_file": relative(pose_file),
+        "source_record_index": 1 if pose_file.is_file() else "",
+        "receptor_file": relative(receptor_file),
+        "complex_file": relative(complex_file),
+        "atom_map_file": relative(directory / "atom_map.json"),
+        "qc_file": relative(directory / "qc.json"),
+        "authoritative_ligand_file": "inputs/ligands.sdf",
+        "authoritative_record_index": microstate.record_index,
+        "_query_id": prediction.query_id,
+    }
