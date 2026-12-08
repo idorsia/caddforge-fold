@@ -32,7 +32,10 @@ class CofoldiaTool(ToolPlugin):
     )
     output_ports = (
         OutputPort("hypotheses", ArtifactKind.POSE_MANIFEST, "hypotheses",
-                   description="Final hypotheses (cluster #2 representatives) with lineage and QC."),
+                   description="Final hypotheses (cluster #3 representatives after minimization, else cluster #2 "
+                               "representatives) with lineage and QC."),
+        OutputPort("minimized_hypotheses", ArtifactKind.POSE_MANIFEST, "minimized_hypotheses",
+                   description="Every cluster-#2 hypothesis with its minimization outcome and cluster-#3 assignment."),
         OutputPort("microstates", ArtifactKind.TABULAR_SCORES, "microstates"),
         OutputPort("complexes", ArtifactKind.PROTEIN_STRUCTURE, "hypotheses", path_collection_column="receptor_file"),
         OutputPort("ligands", ArtifactKind.POSE_COLLECTION, "hypotheses", path_collection_column="pose_file"),

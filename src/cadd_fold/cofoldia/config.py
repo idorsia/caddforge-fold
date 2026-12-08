@@ -127,6 +127,19 @@ def _default_cluster_settings() -> BaseModel:
     return ClusterSettings(representative={"prefer": [{"column": "qc_class", "values": ["plausible", "repairable"]}]})
 
 
+def _default_post_minimization_settings() -> BaseModel:
+    """Cluster #3 prefers minimized coordinates, then cofolded poses, then QC class."""
+    return ClusterSettings(
+        representative={
+            "prefer": [
+                {"column": "minimization_status", "values": ["minimized"]},
+                {"column": "source", "values": ["cofold", "gnina"]},
+                {"column": "qc_class", "values": ["plausible", "repairable"]},
+            ]
+        }
+    )
+
+
 class _EnginesBase(BaseModel):
     """Ensemble members; every registered engine is enabled unless opted out."""
 
@@ -303,6 +316,27 @@ class ClusteringPhase(BaseModel):
     compute: PhaseCompute = Field(default_factory=PhaseCompute)
 
 
+class PostMinimizationClusteringPhase(ClusteringPhase):
+    """md/cluster-complexes #3 on the minimized hypotheses, per chunk (groups: microstates).
+
+    Minimization moves near-duplicate hypotheses into the same local minimum; this
+    step merges them. Each hypothesis enters with the coordinates it is reported
+    with: minimized when its minimization produced structures, otherwise its
+    unminimized coordinates, so no microstate loses its hypotheses. The
+    representatives become the final hypotheses; every minimized hypothesis and its
+    cluster-#3 assignment stay in ``minimized_hypotheses.csv``. Runs only when
+    minimization is enabled.
+    """
+
+    settings: ClusterSettings = Field(  # type: ignore[valid-type]
+        default_factory=_default_post_minimization_settings,
+        description=(
+            "md/cluster-complexes settings. Representatives prefer minimized coordinates, then cofolded "
+            "poses, then QC class (rule columns: minimization_status, source, qc_class, engine)."
+        ),
+    )
+
+
 class DockingPhase(BaseModel):
     """docking/gnina per cluster-#1 representative (CPU by default)."""
 
@@ -379,6 +413,9 @@ class CofoldiaConfig(BaseConfig):
     docking: DockingPhase = Field(default_factory=DockingPhase)
     clustering_post_docking: ClusteringPhase = Field(default_factory=ClusteringPhase)
     minimization: MinimizationPhase = Field(default_factory=MinimizationPhase)
+    clustering_post_minimization: PostMinimizationClusteringPhase = Field(
+        default_factory=PostMinimizationClusteringPhase
+    )
     orchestration: OrchestrationSettings = Field(default_factory=OrchestrationSettings)
 
     @field_validator("ligands_path")
@@ -414,6 +451,7 @@ class CofoldiaConfig(BaseConfig):
             ("msa", self.msa.compute, True),
             ("clustering_pre_docking", self.clustering_pre_docking.compute, True),
             ("clustering_post_docking", self.clustering_post_docking.compute, True),
+            ("clustering_post_minimization", self.clustering_post_minimization.compute, True),
             ("docking", self.docking.compute, bool(self.docking.gnina.no_gpu)),
             ("minimization", self.minimization.compute, self.minimization.settings.platform in {"CPU", "Reference"}),
         ):

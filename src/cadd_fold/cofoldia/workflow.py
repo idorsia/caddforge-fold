@@ -81,6 +81,10 @@ HYPOTHESIS_COLUMNS = (
     "cluster_post_docking_id",
     "cluster_size",
     "cluster_support",
+    "cluster_post_minimization_id",
+    "cluster_post_minimization_size",
+    "cluster_post_minimization_support",
+    "cluster_post_minimization_coordinates",  # minimized | unminimized: coordinates cluster #3 used
     "native_ranking_metric",
     "native_ranking_score",
     "minimizedAffinity",
@@ -113,6 +117,11 @@ MINIMIZATION_COLUMNS = (
     *MINIMIZED_PATH_COLUMNS,
 )
 MICROSTATE_COLUMNS = ("microstate_id", "ligand_id", "chunk", "status", "failure", "hypotheses")
+#: Passthrough columns of the cluster-#3 input manifest (representative rules may use them).
+POST_MINIMIZATION_INPUT_COLUMNS = (
+    "pose_id", "parent_id", "ligand_id", "microstate_id", "source", "engine", "seed", "qc_class",
+    "minimization_status",
+)
 
 
 class CofoldiaError(RuntimeError):
@@ -229,7 +238,8 @@ class CofoldiaWorkflow(Workflow):
                 except Exception as error:
                     raise ValueError(f"docking.gnina is invalid: {error}") from error
             for name, phase in (("clustering_pre_docking", self.config.clustering_pre_docking),
-                                ("clustering_post_docking", self.config.clustering_post_docking)):
+                                ("clustering_post_docking", self.config.clustering_post_docking),
+                                ("clustering_post_minimization", self.config.clustering_post_minimization)):
                 if phase.enabled:
                     try:
                         ClusterComplexesConfig.model_validate(
@@ -367,7 +377,8 @@ class CofoldiaWorkflow(Workflow):
                                            cluster2_inputs, failures, prefix="c2")
             hypotheses = self._hypotheses(chunk_outcomes, cluster1, docking, cluster2)
             minimization = self._minimization_phase(chunk_outcomes, hypotheses)
-            return self._finalize(chunk_outcomes, hypotheses, minimization, failures)
+            cluster3 = self._post_minimization_phase(chunk_outcomes, hypotheses, minimization, failures)
+            return self._finalize(chunk_outcomes, hypotheses, minimization, failures, cluster3)
         except InterruptedError as error:
             return Result(job.id, self.tool_name, JobStatus.CANCELLED, metrics={"error": str(error)})
 
@@ -1041,9 +1052,99 @@ class CofoldiaWorkflow(Workflow):
                 pose_id = child["metadata"]["pose_id"]
                 if result := results.get(child["key"]):
                     outcomes[pose_id] = _minimization_outcome(result, Path(child["run_directory"]) / "results")
-                else:
-                    outcomes[pose_id] = {"status": "failed", "error": "minimization produced no committed result"}
         return outcomes
+
+    def _with_minimization(self, row: dict[str, Any], minimization: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """One hypothesis with its minimization outcome (absolute paths)."""
+        enabled = self.config.minimization.enabled
+        record = dict(row)
+        outcome = minimization.get(row["pose_id"], {}) if enabled else {}
+        for column in MINIMIZATION_COLUMNS:
+            record[column] = outcome.get(column, "")
+        record["minimization_status"] = outcome.get("status", "failed" if enabled else "not_run")
+        record["minimization_error"] = outcome.get("error", "" if not enabled or outcome else
+                                                   "hypothesis was not minimized")
+        return record
+
+    def _post_minimization_phase(
+        self,
+        chunks: list[dict[str, Any]],
+        hypotheses: dict[int, dict[str, Any]],
+        minimization: dict[str, dict[str, Any]],
+        failures: dict[str, str],
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """Cluster #3: md/cluster-complexes on the hypotheses after minimization.
+
+        Each hypothesis enters with the coordinates it is reported with (minimized
+        structures when minimization produced them, else its unminimized ones), so
+        microstates whose minimizations failed keep their hypotheses.
+
+        Returns:
+            dict: Per chunk, pose id to its cluster-#3 assignment (``cluster_id``,
+            ``cluster_size``, ``cluster_support``, ``representative``, ``coordinates``).
+            Chunks absent from the result were not clustered.
+        """
+        phase = self.config.clustering_post_minimization
+        if not phase.enabled or not self.config.minimization.enabled:
+            return {}
+        assert self.root is not None
+        planned: list[dict[str, Any]] = []
+        coordinates: dict[int, dict[str, str]] = {}
+        for chunk in chunks:
+            rows = hypotheses.get(chunk["index"], {}).get("rows", [])
+            if not rows:
+                continue
+            manifest_rows, used = [], {}
+            for row in rows:
+                record = self._with_minimization(row, minimization)
+                minimized = record["minimization_status"] == "minimized"
+                used[row["pose_id"]] = "minimized" if minimized else "unminimized"
+                manifest_rows.append(
+                    {
+                        **{column: record.get(column, "") for column in POST_MINIMIZATION_INPUT_COLUMNS},
+                        "cluster_post_minimization_coordinates": used[row["pose_id"]],
+                        "pose_file": record["minimized_pose_file"] if minimized else record["pose_file"],
+                        "source_record_index": 1 if minimized else record["source_record_index"],
+                        "receptor_file": record["minimized_receptor_file"] if minimized else record["receptor_file"],
+                        "complex_file": record["minimized_complex_file"] if minimized else record["complex_file"],
+                    }
+                )
+            path = self.root / "inputs" / "cluster3" / f"chunk_{chunk['index']:04d}.csv"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = _csv_text(
+                (*POST_MINIMIZATION_INPUT_COLUMNS, "cluster_post_minimization_coordinates",
+                 "pose_file", "source_record_index", "receptor_file", "complex_file"),
+                manifest_rows,
+            )
+            # Rewritten only when it changes, so resumed campaigns reuse completed clustering.
+            if not path.is_file() or path.read_text(encoding="utf-8") != content:
+                temporary = path.with_name(f".{path.name}.pending")
+                temporary.write_text(content, encoding="utf-8")
+                temporary.replace(path)
+            coordinates[chunk["index"]] = used
+            planned.append({**chunk, "usable_manifests": [str(path)]})
+        outputs = self._cluster_phase("cluster3", phase, planned, lambda chunk: list(chunk["usable_manifests"]),
+                                      failures, prefix="c3")
+        assignments: dict[int, dict[str, dict[str, Any]]] = {}
+        for index, paths in outputs.items():
+            membership = paths.get("membership")
+            representatives = paths.get("representatives_manifest")
+            if not membership or not representatives or not Path(representatives).is_file():
+                continue
+            support = {row["cluster_id"]: row.get("cluster_support", "") for row in _rows(Path(representatives))}
+            chunk_assignments = {}
+            for row in _rows(Path(membership)):
+                cluster_id = row.get("cluster_id", "")
+                chunk_assignments[row["pose_id"]] = {
+                    "cluster_id": cluster_id,
+                    "cluster_size": row.get("cluster_size", ""),
+                    "cluster_support": support.get(cluster_id, ""),
+                    # Rows excluded from clustering are kept as their own hypotheses.
+                    "representative": row.get("is_representative") in {"1", "True", "true"} or not cluster_id,
+                    "coordinates": coordinates[index].get(row["pose_id"], ""),
+                }
+            assignments[index] = chunk_assignments
+        return assignments
 
     def _single_record(self, row: dict[str, Any], key: str) -> Path:
         """The hypothesis ligand as a one-record SDF (md/minimize reads exactly one molecule)."""
@@ -1075,24 +1176,33 @@ class CofoldiaWorkflow(Workflow):
         hypotheses_by_chunk: dict[int, dict[str, Any]],
         minimization: dict[str, dict[str, Any]],
         failures: dict[str, str],
+        cluster3: dict[int, dict[str, dict[str, Any]]] | None = None,
     ) -> Result:
-        """Commit hypotheses, per-microstate outcomes and coverage (Case A)."""
+        """Commit hypotheses, per-microstate outcomes and coverage (Case A).
+
+        With cluster #3, ``hypotheses.csv`` holds its representatives and
+        ``minimized_hypotheses.csv`` every hypothesis that entered it.
+        """
         assert self.root is not None
+        cluster3 = cluster3 or {}
         report_stage("finalize", summary="Committing hypotheses and coverage")
         output = self.root / "results" / OUTPUT_NAME
         output.mkdir(parents=True, exist_ok=True)
-        enabled = self.config.minimization.enabled
+        all_hypotheses: list[dict[str, Any]] = []
         hypotheses: list[dict[str, Any]] = []
         minimized_checksums: dict[str, str] = {}
         for chunk in chunks:
+            assignments = cluster3.get(chunk["index"])
             for row in hypotheses_by_chunk.get(chunk["index"], {}).get("rows", []):
-                record = dict(row)
-                outcome = minimization.get(row["pose_id"], {}) if enabled else {}
-                for column in MINIMIZATION_COLUMNS:
-                    record[column] = outcome.get(column, "")
-                record["minimization_status"] = outcome.get("status", "failed" if enabled else "not_run")
-                record["minimization_error"] = outcome.get("error", "" if not enabled or outcome else
-                                                           "hypothesis was not minimized")
+                record = self._with_minimization(row, minimization)
+                assignment = (assignments or {}).get(row["pose_id"])
+                if assignment is not None:
+                    record.update(
+                        cluster_post_minimization_id=assignment["cluster_id"],
+                        cluster_post_minimization_size=assignment["cluster_size"],
+                        cluster_post_minimization_support=assignment["cluster_support"],
+                        cluster_post_minimization_coordinates=assignment["coordinates"],
+                    )
                 for column in (*PATH_COLUMNS, *MINIMIZED_PATH_COLUMNS):
                     value = record.get(column, "")
                     record[column] = os.path.relpath(value, output) if value else ""
@@ -1106,7 +1216,11 @@ class CofoldiaWorkflow(Workflow):
                     record.update(minimization_status="failed", minimization_error=f"Cannot read minimized artifacts: {error}")
                 else:
                     minimized_checksums.update(hashes)
-                hypotheses.append(record)
+                all_hypotheses.append(record)
+                # Unclustered chunks (cluster #3 disabled or failed) keep every hypothesis.
+                if assignments is None or assignment is None or assignment["representative"]:
+                    hypotheses.append(record)
+        clustered = bool(cluster3)
         counts = Counter(row["microstate_id"] for row in hypotheses)
         microstate_rows = []
         for chunk in chunks:
@@ -1120,9 +1234,12 @@ class CofoldiaWorkflow(Workflow):
         failed = sorted(row["microstate_id"] for row in microstate_rows if row["status"] == "failed")
         coverage = (total - len(failed)) / total if total else 0.0
         _write_csv(output / "hypotheses.csv", (*HYPOTHESIS_COLUMNS, *MINIMIZATION_COLUMNS), hypotheses)
+        if clustered:
+            _write_csv(output / "minimized_hypotheses.csv", (*HYPOTHESIS_COLUMNS, *MINIMIZATION_COLUMNS),
+                       all_hypotheses)
         _write_csv(output / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
         referenced = {
-            value for row in hypotheses for column in PATH_COLUMNS
+            value for row in all_hypotheses for column in PATH_COLUMNS
             if (value := row[column])
         }
         atomic_write_json(
@@ -1145,12 +1262,14 @@ class CofoldiaWorkflow(Workflow):
             "hypotheses": len(hypotheses),
             "hypotheses_cofolded": sum(1 for row in hypotheses if row["source"] != "gnina"),
             "hypotheses_docked": sum(1 for row in hypotheses if row["source"] == "gnina"),
-            "hypotheses_minimized": sum(1 for row in hypotheses if row["minimization_status"] == "minimized"),
+            "hypotheses_minimized": sum(1 for row in all_hypotheses if row["minimization_status"] == "minimized"),
             "hypotheses_minimization_failed": sum(
-                1 for row in hypotheses if row["minimization_status"] in {"failed", "quality_rejected"}
+                1 for row in all_hypotheses if row["minimization_status"] in {"failed", "quality_rejected"}
             ),
-            "hypotheses_minimization_flagged": sum(1 for row in hypotheses if row["minimization_flags"]),
+            "hypotheses_minimization_flagged": sum(1 for row in all_hypotheses if row["minimization_flags"]),
         }
+        if clustered:
+            metrics["hypotheses_before_post_minimization_clustering"] = len(all_hypotheses)
         status = JobStatus.COMPLETED
         if coverage < self.config.campaign.min_coverage:
             status = JobStatus.FAILED
@@ -1168,6 +1287,7 @@ class CofoldiaWorkflow(Workflow):
             metrics=metrics,
             paths={
                 "hypotheses": output / "hypotheses.csv",
+                **({"minimized_hypotheses": output / "minimized_hypotheses.csv"} if clustered else {}),
                 "microstates": output / "microstates.csv",
                 "manifest_checksums": output / "manifest_checksums.json",
                 "state": self.root / STATE_FILE,

@@ -118,6 +118,12 @@ def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
     assert not MINIMIZE_BOUND_FIELDS & set(payload["minimization"]["settings"])
     assert payload["minimization"]["settings"]["mode"] == "pocket_restrained"
     assert payload["minimization"]["compute"]["slurm_cpus_per_task"] == 8
+    from cadd_fold.cofoldia.config import ClusterSettings
+
+    cluster3 = payload["clustering_post_minimization"]
+    assert cluster3["enabled"] is True and set(cluster3["settings"]) == set(ClusterSettings.model_fields)
+    assert [rule["column"] for rule in cluster3["settings"]["representative"]["prefer"]] == [
+        "minimization_status", "source", "qc_class"]
     # Generated from GninaConfig: everything except BaseConfig and the bound inputs/box.
     assert "exhaustiveness" in payload["docking"]["gnina"] and "receptor_path" not in payload["docking"]["gnina"]
     assert set(GninaSettings.model_fields) < set(GninaConfig.model_fields)
@@ -641,3 +647,56 @@ def test_chunk_slots_are_reused_only_after_a_graph_finishes(cofoldia_config, mon
         assert len(waited) == max(0, index - 1)
         parents[index] = Job(id=str(index), tool_name="cofoldia", backend="slurm", run_directory=tmp_path / str(index))
     assert waited == [["0", "1"], ["1", "2"]]
+
+
+# ------------------------------------------------------------------------------ cluster #3 (post-minimization)
+def test_post_minimization_clustering_reduces_final_hypotheses(cofoldia_config):
+    """Cluster #3 merges minimized hypotheses; all of them stay in minimized_hypotheses.csv."""
+    config = cofoldia_config()
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert {"cluster3-0000", "cluster3-0001"} <= set(state["phases"])
+    everything = _rows(result.paths["minimized_hypotheses"])
+    final = _rows(result.paths["hypotheses"])
+    assert result.metrics["hypotheses_before_post_minimization_clustering"] == len(everything)
+    assert result.metrics["hypotheses"] == len(final) <= len(everything)
+    assert result.metrics["hypotheses_minimized"] == len(everything)
+    assert {row["pose_id"] for row in final} <= {row["pose_id"] for row in everything}
+    assert all(row["cluster_post_minimization_id"].startswith("c3_") for row in everything)
+    assert all(row["cluster_post_minimization_coordinates"] == "minimized" for row in everything)
+    # One representative per cluster #3 cluster; members point to the same cluster id.
+    clusters = {row["cluster_post_minimization_id"] for row in everything}
+    assert len(final) == len(clusters)
+    assert {row["cluster_post_minimization_id"] for row in final} == clusters
+    # Every microstate keeps at least one final hypothesis.
+    assert {row["microstate_id"] for row in final} == {row["microstate_id"] for row in everything}
+    # The cluster-#3 input binds the minimized structures, not the cluster-#2 copies.
+    inputs = _rows(job.run_directory / "inputs" / "cluster3" / "chunk_0000.csv")
+    assert all("minimize-" in row["pose_file"] and row["source_record_index"] == "1" for row in inputs)
+
+
+def test_post_minimization_clustering_keeps_unminimized_hypotheses(cofoldia_config, monkeypatch):
+    """Failed minimizations enter cluster #3 with their unminimized coordinates."""
+    monkeypatch.setenv("FAKE_MINIMIZE_FAIL", "phenol")
+    _, result = _run(cofoldia_config())
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    everything = _rows(result.paths["minimized_hypotheses"])
+    phenol = [row for row in everything if row["microstate_id"] == "phenol"]
+    assert phenol and all(row["cluster_post_minimization_coordinates"] == "unminimized" for row in phenol)
+    assert any(row["microstate_id"] == "phenol" for row in _rows(result.paths["hypotheses"]))
+
+
+def test_post_minimization_clustering_can_be_disabled(cofoldia_config):
+    config = cofoldia_config(clustering_post_minimization={"enabled": False})
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    assert "minimized_hypotheses" not in result.paths
+    assert "hypotheses_before_post_minimization_clustering" not in result.metrics
+    assert not any(name.startswith("cluster3-") for name in json.loads(
+        (job.run_directory / "cofoldia_state.json").read_text())["phases"])
+    assert all(row["cluster_post_minimization_id"] == "" for row in _rows(result.paths["hypotheses"]))
+    # Without minimization there is nothing new to cluster.
+    _, unminimized = _run(cofoldia_config(minimization={"enabled": False},
+                                          run_directory=config.run_directory.parent / "no-min"))
+    assert "minimized_hypotheses" not in unminimized.paths
