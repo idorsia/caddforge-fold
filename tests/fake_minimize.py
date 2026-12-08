@@ -35,6 +35,18 @@ def fake_minimize_run(self, job: Job, context=None) -> Result:
                         paths={"result_record": record})
         result.save(record)
         return result
+    if self.config.ligand_parameters_path is not None:
+        # The real tool rejects parameters of another ordered graph; mirror that check.
+        from cadd_md.ligand_chemistry import load_authoritative_ligand
+        from cadd_md.ligand_parameters import ligand_graph_sha256
+
+        expected = json.loads(Path(self.config.ligand_parameters_path).read_text())["ligand_graph_sha256"]
+        if ligand_graph_sha256(load_authoritative_ligand(self.config.ligand_path)) != expected:
+            result = Result(job.id, "minimize", JobStatus.FAILED,
+                            metrics={"error": "LigandParameterError: another ordered ligand graph"},
+                            paths={"result_record": record})
+            result.save(record)
+            return result
     structures = output / "structures"
     structures.mkdir(parents=True, exist_ok=True)
     paths = {
@@ -63,5 +75,41 @@ def fake_minimize_run(self, job: Job, context=None) -> Result:
         paths={**paths, "result_record": record},
         extra={"quality_flags": [{"code": "residual_one_four_overlaps", "observed": 2, "threshold": 0}]},
     )
+    result.save(record)
+    return result
+
+
+def fake_ligand_parameters_run(self, job: Job, context=None) -> Result:
+    """Stand-in for md/ligand-parameters: publishes a manifest bound to the input graph.
+
+    - FAKE_LIGAND_PARAMETERS_FAIL: microstate-id substring whose parameterization fails.
+    - FAKE_LIGAND_PARAMETERS_LOG: JSON-lines file receiving every received config.
+    """
+    from cadd_md.ligand_chemistry import load_authoritative_ligand
+    from cadd_md.ligand_parameters import ligand_graph_sha256
+
+    run = Path(job.run_directory)
+    microstate_id = job.metadata.get("cofoldia", {}).get("microstate_id", "")
+    log = os.environ.get("FAKE_LIGAND_PARAMETERS_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"microstate_id": microstate_id, **self.config.model_dump(mode="json")}) + "\n")
+    record = run / "results" / "result_record.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    fail = os.environ.get("FAKE_LIGAND_PARAMETERS_FAIL")
+    if fail and fail in microstate_id:
+        result = Result(job.id, "ligand-parameters", JobStatus.FAILED,
+                        metrics={"error": "ValueError: injected charge residual"}, paths={"result_record": record})
+        result.save(record)
+        return result
+    output = run / "results" / "ligand_parameters"
+    output.mkdir(parents=True, exist_ok=True)
+    molecule = load_authoritative_ligand(self.config.ligand_path)
+    manifest = output / "ligand_parameters.json"
+    manifest.write_text(json.dumps({"kind": "cadd_md.ligand_parameters", "schema_version": 1, "fake": True,
+                                    "ligand_graph_sha256": ligand_graph_sha256(molecule)}))
+    result = Result(job.id, "ligand-parameters", JobStatus.COMPLETED,
+                    metrics={"atom_count": molecule.GetNumAtoms()},
+                    paths={"ligand_parameters": manifest, "result_record": record})
     result.save(record)
     return result

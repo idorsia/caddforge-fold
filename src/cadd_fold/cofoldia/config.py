@@ -112,7 +112,7 @@ MINIMIZE_BOUND_FIELDS = frozenset(
         "complex_pdb_path", "protein_pdb_path", "ligand_path", "lig_resname", "ligand_atom_map_path",
         "ligand_net_charge", "protein_states_path", "protein_links_path", "cofactors",
         "isolated_ion_residue_indices", "metal_sites", "amber_topology_path", "amber_coordinates_path",
-        "amber_mapping_path", "component_mobility", "terminal_oxt", "cpu_threads",
+        "amber_mapping_path", "component_mobility", "terminal_oxt", "cpu_threads", "ligand_parameters_path",
     }
 )
 MinimizeSettings = _tool_settings(
@@ -377,6 +377,15 @@ class MinimizationPhase(BaseModel):
 
     enabled: bool = Field(default=True)
     settings: MinimizeSettings = Field(default_factory=MinimizeSettings)  # type: ignore[valid-type]
+    ligand_parameters: Literal["per_microstate", "per_hypothesis"] = Field(
+        default="per_microstate",
+        description=(
+            "per_microstate: md/ligand-parameters generates GAFF2/AM1-BCC parameters once per microstate "
+            "from its authoritative conformer, and every hypothesis of that microstate reuses them "
+            "(identical charges for all its hypotheses). per_hypothesis: md/minimize parameterizes "
+            "each hypothesis from its own pose (one AM1-BCC calculation per hypothesis)."
+        ),
+    )
     max_concurrent: int | None = Field(default=None, ge=1, description="Concurrent minimization array tasks.")
     compute: PhaseCompute = Field(  # type: ignore[valid-type]
         default_factory=lambda: PhaseCompute(slurm_cpus_per_task=8),

@@ -16,15 +16,20 @@ Status: development pilot. Tools:
   of a prepared ligand library; takes MSAs from explicit paths or an
   `msa_manifest_path`, and every engine reuses the same alignments.
 - `fold/cofoldia`: campaign workflow (MSA → prediction with every engine →
-  cluster #1 → GNINA → cluster #2 → `md/minimize` of the final hypotheses) as a
+  cluster #1 → GNINA → cluster #2 → `md/minimize` → cluster #3) as a
   local registry coordinator over registered child jobs. All engines run by
   default (`engines.<engine>.enabled: false` opts out), each as
   `prediction.gpus_per_engine` parallel GPU jobs (default 1). Docked poses are
   mapped onto the authoritative chemistry and QC'd like cofolded poses.
-  Minimization runs one 8-CPU job per hypothesis (pocket-restrained by default),
-  keeps both coordinate sets and reports quality flags; every histidine needs an
-  explicit `minimization.settings.residue_states` entry, and the worker pack needs
-  AmberTools and ParmEd (`examples/pilot_smoke/build_worker_pack.sh`).
+  Minimization runs one 8-CPU job per hypothesis (pocket-restrained by default)
+  with GAFF2/AM1-BCC parameters generated once per microstate by
+  `md/ligand-parameters`, keeps both coordinate sets and reports quality flags;
+  cluster #3 then merges hypotheses that minimized into the same pose. Every
+  histidine needs an explicit `minimization.settings.residue_states` entry, and
+  the worker pack needs AmberTools and ParmEd
+  (`examples/pilot_smoke/build_worker_pack.sh`).
+- Engine adapters must pass `cadd_fold.engines.conformance`
+  (`tests/test_engine_conformance.py` runs it for every registered engine).
 
 See `COFOLDIA_ARCHITECTURE_PLAN.md` in the CADDForge workspace and the Fold guide
 in `caddforge-docs` (`docs/plugins/fold.md`) for configuration and outputs.

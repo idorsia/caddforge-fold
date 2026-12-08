@@ -1010,14 +1010,26 @@ class CofoldiaWorkflow(Workflow):
             settings["cpu_threads"] = int(runtime["slurm_cpus_per_task"] or 1)
         planned = [(chunk, hypotheses[chunk["index"]]) for chunk in chunks
                    if hypotheses.get(chunk["index"], {}).get("rows")]
+        ligand_parameters: dict[str, dict[str, str]] = {}
+        if phase.ligand_parameters == "per_microstate":
+            ligand_parameters = self._ligand_parameter_phase(planned, runtime)
         parents: dict[int, Job] = {}
         validated_receptors: set[Path] = set()
+        unparameterized: dict[str, dict[str, Any]] = {}
         for (chunk, entry), share in self._limited_chunks(planned, parents, phase.max_concurrent):
             specs, preparation = [], []
             for row in entry["rows"]:
                 key = safe_identifier(row["pose_id"])
                 metadata = {"pose_id": row["pose_id"], "microstate_id": row["microstate_id"],
                             "ligand_id": row["ligand_id"]}
+                parameters = ligand_parameters.get(row["microstate_id"], {})
+                if phase.ligand_parameters == "per_microstate" and not parameters.get("manifest"):
+                    # The microstate's parameterization failed: no minimization, reason kept.
+                    unparameterized[row["pose_id"]] = {
+                        "status": "failed",
+                        "error": f"ligand parameterization: {parameters.get('error', 'no committed result')}",
+                    }
+                    continue
                 try:
                     receptor = Path(row["receptor_file"])
                     if receptor not in validated_receptors:
@@ -1030,6 +1042,7 @@ class CofoldiaWorkflow(Workflow):
                             "ligand_path": self._single_record(row, key),
                             # Predicted receptors omit the chain-terminal OXT.
                             "terminal_oxt": "reconstruct",
+                            "ligand_parameters_path": parameters.get("manifest"),
                             **runtime,
                         }
                     )
@@ -1042,7 +1055,7 @@ class CofoldiaWorkflow(Workflow):
                 inputs=_pose_inputs(entry["sources"]), max_concurrent=share, preparation_failures=preparation,
             )
         self._wait(list(parents.values()))
-        outcomes: dict[str, dict[str, Any]] = {}
+        outcomes: dict[str, dict[str, Any]] = dict(unparameterized)
         for parent in parents.values():
             entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
             for item in entry.get("preparation_failures", []):
@@ -1053,6 +1066,83 @@ class CofoldiaWorkflow(Workflow):
                 if result := results.get(child["key"]):
                     outcomes[pose_id] = _minimization_outcome(result, Path(child["run_directory"]) / "results")
         return outcomes
+
+    def _ligand_parameter_phase(
+        self, planned: list[tuple[dict[str, Any], dict[str, Any]]], runtime: dict[str, Any]
+    ) -> dict[str, dict[str, str]]:
+        """md/ligand-parameters once per microstate with hypotheses (per chunk graph).
+
+        The parameterization input is the authoritative microstate rebuilt exactly as
+        hypothesis poses are built (authoritative heavy atoms, hydrogens added by
+        RDKit), so every pose of the microstate has the same ordered graph and can
+        reuse the parameters. Charges come from the authoritative conformer.
+
+        Returns:
+            dict: Microstate id to ``{"manifest": path}`` or ``{"error": reason}``.
+        """
+        from cadd_md.ligand_parameters import LigandParametersConfig
+
+        phase = self.config.minimization
+        report_stage("ligand_parameters", summary="GAFF2/AM1-BCC parameters once per microstate")
+        assert self.root is not None
+        parents: dict[int, Job] = {}
+        results: dict[str, dict[str, str]] = {}
+        for (chunk, entry), share in self._limited_chunks(planned, parents, phase.max_concurrent):
+            wanted = list(dict.fromkeys(row["microstate_id"] for row in entry["rows"]))
+            microstates = {
+                m.microstate_id: m
+                for m in load_microstates(Path(chunk["ligands_path"]), id_property=self.config.ligand_id_property)
+            }
+            specs, preparation = [], []
+            for microstate_id in wanted:
+                key = safe_identifier(microstate_id)
+                metadata = {"microstate_id": microstate_id}
+                try:
+                    config = LigandParametersConfig.model_validate(
+                        {"ligand_path": self._parameterization_input(microstates[microstate_id], key),
+                         "lig_resname": "LIG", **runtime}
+                    )
+                except Exception as error:  # noqa: BLE001 - one microstate, reported
+                    preparation.append({"key": key, "error": f"{type(error).__name__}: {error}", "metadata": metadata})
+                    continue
+                specs.append(ChildSpec(key, "md/ligand-parameters", config, metadata))
+            parents[chunk["index"]] = self._phase(
+                f"ligparams-{chunk['index']:04d}", specs, collect_children, phase.compute,
+                inputs=[spec.config.ligand_path for spec in specs], max_concurrent=share,
+                preparation_failures=preparation,
+            )
+        self._wait(list(parents.values()))
+        for parent in parents.values():
+            entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
+            for item in entry.get("preparation_failures", []):
+                results[item["metadata"]["microstate_id"]] = {"error": f"preparation: {item['error']}"}
+            committed = {child["key"]: child for child in self._phase_record(parent)["children"]}
+            for child in entry["children"]:
+                microstate_id = child["metadata"]["microstate_id"]
+                record = committed.get(child["key"], {})
+                manifest = record.get("paths", {}).get("ligand_parameters")
+                if record.get("status") == JobStatus.COMPLETED.value and manifest and Path(manifest).is_file():
+                    results[microstate_id] = {"manifest": str(manifest)}
+                else:
+                    results[microstate_id] = {"error": record.get("error") or "md/ligand-parameters produced no result"}
+        return results
+
+    def _parameterization_input(self, microstate: Microstate, key: str) -> Path:
+        """Authoritative microstate with the atom order of its hypothesis poses (content-addressed)."""
+        from rdkit import Chem
+
+        assert self.root is not None
+        molecule = Chem.AddHs(Chem.RemoveHs(microstate.molecule()), addCoords=True)
+        molecule.SetProp("_Name", microstate.microstate_id)
+        block = Chem.MolToMolBlock(molecule, forceV3000=molecule.GetNumAtoms() > 999) + "$$$$\n"
+        data = block.encode("utf-8")
+        path = self.root / "inputs" / "ligand_parameters" / hashlib.sha256(data).hexdigest()[:16] / f"{key}.sdf"
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.pending")
+            temporary.write_bytes(data)
+            temporary.replace(path)
+        return path
 
     def _with_minimization(self, row: dict[str, Any], minimization: dict[str, dict[str, Any]]) -> dict[str, Any]:
         """One hypothesis with its minimization outcome (absolute paths)."""

@@ -37,11 +37,14 @@ def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
     gnina.chmod(0o755)
     root = predict_inputs["root"]
     # The fake receptors are backbone-only; md/minimize is replaced by its result contract.
+    from cadd_md.ligand_parameters import LigandParametersWorkflow
     from cadd_md.minimize.workflow import MinimizeWorkflow
-    from fake_minimize import fake_minimize_run
+    from fake_minimize import fake_ligand_parameters_run, fake_minimize_run
 
     monkeypatch.setattr(MinimizeWorkflow, "run", fake_minimize_run)
+    monkeypatch.setattr(LigandParametersWorkflow, "run", fake_ligand_parameters_run)
     monkeypatch.setenv("FAKE_MINIMIZE_LOG", str(tmp_path / "minimize_calls.jsonl"))
+    monkeypatch.setenv("FAKE_LIGAND_PARAMETERS_LOG", str(tmp_path / "ligand_parameter_calls.jsonl"))
 
     def make(**overrides):
         values = {
@@ -700,3 +703,48 @@ def test_post_minimization_clustering_can_be_disabled(cofoldia_config):
     _, unminimized = _run(cofoldia_config(minimization={"enabled": False},
                                           run_directory=config.run_directory.parent / "no-min"))
     assert "minimized_hypotheses" not in unminimized.paths
+
+
+# ------------------------------------------------------------------------------ ligand parameters per microstate
+def test_ligand_parameters_are_generated_once_per_microstate_and_reused(cofoldia_config, tmp_path):
+    """One md/ligand-parameters job per microstate; every hypothesis reuses its manifest."""
+    job, result = _run(cofoldia_config())
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    parameter_calls = [json.loads(line) for line in (tmp_path / "ligand_parameter_calls.jsonl").read_text().splitlines()]
+    minimize_calls = [json.loads(line) for line in (tmp_path / "minimize_calls.jsonl").read_text().splitlines()]
+    everything = _rows(result.paths["minimized_hypotheses"])
+    assert sorted(call["microstate_id"] for call in parameter_calls) == sorted({row["microstate_id"] for row in everything})
+    assert minimize_calls and all(call["ligand_parameters_path"] for call in minimize_calls)
+    # The fake md/minimize rejects another ordered graph, so success shows the poses match the
+    # parameterization input atom for atom.
+    assert all(row["minimization_status"] == "minimized" for row in everything)
+    by_microstate = {}
+    for call in minimize_calls:
+        microstate = next(row["microstate_id"] for row in everything if row["pose_id"] == call["pose_id"])
+        by_microstate.setdefault(microstate, set()).add(call["ligand_parameters_path"])
+    assert all(len(paths) == 1 for paths in by_microstate.values())
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert any(name.startswith("ligparams-") for name in state["phases"])
+
+
+def test_failed_ligand_parameterization_keeps_unminimized_hypotheses(cofoldia_config, monkeypatch, tmp_path):
+    monkeypatch.setenv("FAKE_LIGAND_PARAMETERS_FAIL", "phenol")
+    _, result = _run(cofoldia_config())
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    everything = _rows(result.paths["minimized_hypotheses"])
+    phenol = [row for row in everything if row["microstate_id"] == "phenol"]
+    assert phenol and all(row["minimization_status"] == "failed"
+                          and row["minimization_error"].startswith("ligand parameterization") for row in phenol)
+    calls = [json.loads(line) for line in (tmp_path / "minimize_calls.jsonl").read_text().splitlines()]
+    assert not any(call["pose_id"].startswith("phenol") for call in calls)  # no minimize job submitted
+    assert result.metrics["coverage"] == 1.0
+
+
+def test_per_hypothesis_parameterization_remains_available(cofoldia_config, tmp_path):
+    config = cofoldia_config(minimization={"settings": {"residue_states": {"A:18": "HIE"}},
+                                           "ligand_parameters": "per_hypothesis"})
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    assert not (tmp_path / "ligand_parameter_calls.jsonl").exists()
+    calls = [json.loads(line) for line in (tmp_path / "minimize_calls.jsonl").read_text().splitlines()]
+    assert calls and all(call["ligand_parameters_path"] is None for call in calls)
