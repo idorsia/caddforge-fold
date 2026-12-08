@@ -22,7 +22,23 @@ import sys
 from pathlib import Path
 
 import yaml
-from fake_structures import build_complex, env_set
+from fake_structures import build_complex, env_set, template_record
+
+
+def _templates(document: dict, proteins: list[tuple[str, str]]) -> list[dict]:
+    """Validate ``templates`` entries the way Boltz-2's schema parser does."""
+    chains = {chain_id for chain_id, _ in proteins}
+    records = []
+    for entry in document.get("templates", []):
+        assert set(entry) <= {"cif", "chain_id", "template_id", "force", "threshold"}, entry
+        assert len(entry["chain_id"]) == len(entry["template_id"]), entry
+        assert set(entry["chain_id"]) <= chains, entry
+        if entry.get("force"):
+            assert entry["threshold"] > 0
+        record = template_record(Path(entry["cif"]))
+        assert set(entry["template_id"]) <= set(record["chains"]), (entry, record)
+        records.append({**entry, **record})
+    return records
 
 
 def main() -> int:
@@ -72,7 +88,8 @@ def main() -> int:
                     msas[",".join(ids)] = {"format": "empty"}
             else:
                 ligand = item["ligand"]
-        documents[query_id] = {"msas": msas, "constraints": document.get("constraints", [])}
+        documents[query_id] = {"msas": msas, "constraints": document.get("constraints", []),
+                               "templates": _templates(document, proteins)}
         if query_id in env_set("FAKE_BOLTZ_SKIP_QUERY"):
             continue
         directory = root / query_id

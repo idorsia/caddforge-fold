@@ -47,7 +47,11 @@ def test_show_config_exposes_every_field(monkeypatch, tmp_path):
     from cadd_fold.engines import OpenFold3Settings
 
     assert set(engine) == set(OpenFold3Settings.model_fields)
-    assert set(payload["protein_chains"][0]) == {"chain_ids", "sequence", "unpaired_msa_path", "paired_msa_path"}
+    assert set(payload["protein_chains"][0]) == {"chain_ids", "sequence", "unpaired_msa_path", "paired_msa_path",
+                                                 "templates"}
+    from cadd_fold.templates import TemplateSpec
+
+    assert set(payload["protein_chains"][0]["templates"][0]) == set(TemplateSpec.model_fields)
     parsed = PredictConfig.model_validate(payload)
     assert parsed.engines[0].engine == "openfold3"
     assert "/mnt/" not in shown.output and "/scratch/" not in shown.output  # no site-specific paths

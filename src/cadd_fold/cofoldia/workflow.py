@@ -52,6 +52,7 @@ from caddforge.core.workflow import Workflow
 from ..chemistry import Microstate, load_microstates, safe_identifier
 from ..msa import assign_from_manifest
 from ..structures import validate_histidine_numbering
+from ..templates import TemplateError, align_template
 from .collectors import (
     DOCKING_MANIFEST,
     PHASE_RECORD,
@@ -169,6 +170,15 @@ class CofoldiaWorkflow(Workflow):
                     raise ValueError(f"MSA file not found: {path}")
         if self.config.msa.on_missing == "fail" and any(c.unpaired_msa_path is None for c in self.config.protein_chains):
             raise ValueError("Chains without unpaired_msa_path need msa.on_missing: search or single_sequence")
+        for chain in self.config.protein_chains:
+            # Reject unusable templates before any search or prediction job is submitted.
+            for spec in chain.templates:
+                if not spec.path.is_file():
+                    raise ValueError(f"Template not found: {spec.path}")
+                try:
+                    align_template(spec, chain.sequence)
+                except TemplateError as error:
+                    raise ValueError(f"Chain {','.join(chain.chain_ids)}: {error}") from error
         self._validate_tool_settings()
         job_id = uuid4().hex
         root = self._default_run_directory(job_id)

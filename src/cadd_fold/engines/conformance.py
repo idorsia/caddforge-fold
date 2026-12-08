@@ -6,8 +6,9 @@ The checks encode the adapter contract of :mod:`cadd_fold.engines.base` that
 * settings: the ``engine`` discriminator matches the registry key, disabled
   entries need no paths, enabled entries name their pack and assets, and the
   ``show-config`` example exposes every field;
-* inputs: every alignment the engine reads is a staged copy (never the source
-  file), and an unsupported pocket constraint is reported, not dropped;
+* inputs: every alignment and template the engine reads is a staged copy (never
+  the source file), and an unsupported pocket constraint or template is
+  reported, not dropped;
 * invocations: one process for all seeds or one per seed as the capabilities
   declare, distinct output directories, and no MSA server or remote URL;
 * outputs: parsed members are exactly a subset of the expected members, native
@@ -123,7 +124,33 @@ def check_inputs(engine: BaseEngine, requests: list[ComplexRequest], directory: 
     if any(request.pocket for request in requests) and not capabilities.pocket_constraint:
         _require(any("pocket" in note for note in engine.unsupported_inputs),
                  f"{engine.engine_id}: an unsupported pocket constraint was dropped without a note")
+    check_templates(engine, requests, Path(directory), written)
     return Path(inputs)
+
+
+def check_templates(engine: BaseEngine, requests: list[ComplexRequest], directory: Path, written: str) -> None:
+    """Template rules: staged copies of the declared variant, never the user's file, never dropped silently."""
+    templates = [template for request in requests for chain in request.chains for template in chain.templates]
+    if not templates:
+        return
+    capabilities = engine.capabilities()
+    if not capabilities.templates:
+        _require(any("template" in note for note in engine.unsupported_inputs),
+                 f"{engine.engine_id}: unsupported templates were dropped without a note")
+        return
+    _require(capabilities.template_variant in {"aligned", "identical"},
+             f"{engine.engine_id}: unknown template variant {capabilities.template_variant!r}")
+    sources = {str(template.source) for template in templates}
+    sources |= {str(path) for template in templates for path in template.files.values()}
+    leaked = sorted(source for source in sources if source in written)
+    _require(not leaked, f"{engine.engine_id}: native inputs reference unstaged template files: {leaked}")
+    staged = {record["staged"] for record in engine.staged_templates}
+    _require(bool(staged), f"{engine.engine_id}: templates were supplied but none was staged")
+    _require(all(name in written for name in staged), f"{engine.engine_id}: staged templates are not referenced")
+    _require(all(record["variant"] == capabilities.template_variant for record in engine.staged_templates),
+             f"{engine.engine_id}: staged a template variant other than {capabilities.template_variant}")
+    _require(all(any(directory.rglob(name)) for name in staged),
+             f"{engine.engine_id}: staged templates are outside the input tree")
 
 
 # ---------------------------------------------------------------------------------------- invocations

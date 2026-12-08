@@ -5,7 +5,9 @@ job are written as queries of a single query JSON, and all seeds run in the same
 process, so the model is loaded once. MSAs are supplied as precomputed
 ColabFold-style files named ``colabfold_main`` (unpaired) and
 ``colabfold_paired`` (paired), which OpenFold3 0.5.1 selects by default. The
-MSA server and template search are always disabled.
+MSA server and template search are always disabled. User templates are passed
+per chain as CIF-direct templates (``template_cif_paths``) read from the staged
+template directory; fetching from the PDB is disabled.
 
 Reference: https://openfold-3.readthedocs.io/en/latest/input_format_reference.html
 """
@@ -34,6 +36,14 @@ from .base import (
 from .settings import EngineSettingsBase
 
 RANKING_METRIC = "sample_ranking_score"
+TEMPLATE_DIRECTORY = "templates"
+TEMPLATE_PREPROCESSING_DIRECTORY = "template_preprocessing"
+#: Template preprocessor settings the adapter owns: user templates are read from the
+#: staged directory, never fetched, and are already filtered by the configured thresholds.
+TEMPLATE_OWNED_SETTINGS = (
+    "structure_directory", "structure_file_format", "fetch_missing_structures", "output_directory",
+    "cif_direct_min_score", "create_logs", "mode",
+)
 
 
 class OpenFold3Settings(EngineSettingsBase):
@@ -68,7 +78,10 @@ class OpenFold3Settings(EngineSettingsBase):
         owned = {
             ("experiment_settings", "seeds"): "seeds",
             ("experiment_settings", "num_seeds"): "seeds",
+            ("experiment_settings", "use_templates"): "the configured protein_chains[].templates",
             ("output_writer_settings", "structure_format"): "the adapter (mmCIF)",
+            **{("template_preprocessor_settings", key): "the adapter (offline user templates)"
+               for key in TEMPLATE_OWNED_SETTINGS},
         }
         for (section, key), owner in owned.items():
             if isinstance(value.get(section), dict) and key in value[section]:
@@ -111,6 +124,7 @@ class OpenFold3Engine(BaseEngine):
         """
         super().__init__(assets, digests)
         self.settings = settings
+        self.template_directory: Path | None = None
 
     @property
     def checkpoint_path(self) -> Path:
@@ -118,8 +132,9 @@ class OpenFold3Engine(BaseEngine):
         return self.assets["checkpoint"]
 
     def capabilities(self) -> EngineCapabilities:
-        """Pocket constraints and precomputed paired MSAs; all seeds in one process."""
-        return EngineCapabilities(pocket_constraint=True, paired_msa=True, seeds_per_invocation=None)
+        """Pocket constraints, precomputed paired MSAs and CIF templates; all seeds in one process."""
+        return EngineCapabilities(pocket_constraint=True, paired_msa=True, seeds_per_invocation=None,
+                                  templates=True, template_variant="aligned")
 
     def runner_settings(self) -> dict[str, Any]:
         """Generated runner.yml content."""
@@ -135,6 +150,17 @@ class OpenFold3Engine(BaseEngine):
         if self.settings.use_cuequivariance:
             runner["model_update"]["custom"] = {
                 "settings": {"memory": {"eval": {"use_cueq_triangle_kernels": True}}}
+            }
+        if self.template_directory is not None:
+            # CIF-direct templates: read by file stem from the staged directory and never
+            # fetched from the PDB. Thresholds were applied when templates were prepared.
+            runner["template_preprocessor_settings"] = {
+                "structure_directory": str(self.template_directory),
+                "structure_file_format": "cif",
+                "fetch_missing_structures": False,
+                "output_directory": str(self.template_directory.parent.parent / TEMPLATE_PREPROCESSING_DIRECTORY),
+                "cif_direct_min_score": 0.0,
+                "create_logs": True,
             }
         return _deep_merge(runner, self.settings.runner_overrides)
 
@@ -165,6 +191,14 @@ class OpenFold3Engine(BaseEngine):
                         self.stage_alignment(chain.paired_msa, chain.paired_msa_sha256, msa_root, "paired",
                                              "colabfold_paired.a3m")
                     )
+                if chain.templates:
+                    self.template_directory = directory / TEMPLATE_DIRECTORY
+                    if any(template.force for template in chain.templates):
+                        self.note_unsupported("template force: OpenFold3 has no template steering potential")
+                    entry["template_cif_paths"] = [
+                        str(self.stage_template(template, self.template_directory)) for template in chain.templates
+                    ]
+                    entry["template_cif_chain_ids"] = [template.query_chain_id for template in chain.templates]
                 chains.append(entry)
             chains.append(
                 {
@@ -205,7 +239,7 @@ class OpenFold3Engine(BaseEngine):
             "--use_msa_server",
             "false",
             "--use_templates",
-            "false",
+            "true" if self.template_directory is not None else "false",
             "--cluster_environment",
             "local",
             "--output_dir",
@@ -224,7 +258,16 @@ class OpenFold3Engine(BaseEngine):
         return {"OPENFOLD_CACHE": str(cache)}
 
     def parse(self, output_dir: Path, requests: list[ComplexRequest]) -> list[RawPrediction]:
-        """Collect ``<query>/seed_<seed>/<query>_seed_<seed>_sample_<n>_model.cif`` files."""
+        """Collect ``<query>/seed_<seed>/<query>_seed_<seed>_sample_<n>_model.cif`` files.
+
+        Templates OpenFold3 skipped (it only logs that) are reported as unsupported inputs.
+        """
+        usage = self.template_usage()
+        if usage["status"] == "incomplete":
+            for stem in usage["not_selected"]:
+                self.note_unsupported(f"template {stem}: not selected by OpenFold3's template preprocessor")
+        elif usage["status"] == "unverified":
+            self.note_unsupported(f"template use not verifiable: {usage['reason']}")
         predictions: list[RawPrediction] = []
         for request in requests:
             for seed in self.settings.seeds:
@@ -263,4 +306,26 @@ class OpenFold3Engine(BaseEngine):
             "unsupported_inputs": list(self.unsupported_inputs),
             "runner": self.runner_settings(),
             "staged_msas": self.staged_msa_provenance(),
+            "templates": list(self.staged_templates),
+            "template_usage": self.template_usage(),
         }
+
+    def template_usage(self) -> dict[str, Any]:
+        """Which staged templates OpenFold3's template preprocessor selected (from its logs).
+
+        CIF-direct preprocessing skips unusable templates with a log message only, so
+        the logs are the evidence that a template conditioned the prediction.
+        """
+        if self.template_directory is None:
+            return {"status": "no_templates"}
+        logs = self.template_directory.parent.parent / TEMPLATE_PREPROCESSING_DIRECTORY / "template_logs"
+        if not logs.is_dir():
+            return {"status": "unverified", "reason": f"no template preprocessing logs in {logs}"}
+        text = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(logs.glob("*.log")))
+        staged = sorted({record["staged"].rsplit(".", 1)[0] for record in self.staged_templates})
+        selected = [stem for stem in staged if f"from {stem} " in text]
+        failed = [line.strip() for line in text.splitlines()
+                  if "Failed to process CIF file" in line or "does not pass" in line or "is missing" in line]
+        return {"status": "verified" if set(selected) == set(staged) else "incomplete",
+                "selected": selected, "not_selected": sorted(set(staged) - set(selected)),
+                "messages": failed[:20]}

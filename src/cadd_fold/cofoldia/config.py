@@ -528,6 +528,16 @@ class CofoldiaConfig(BaseConfig):
                         "sequence": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQ",
                         "unpaired_msa_path": None,
                         "paired_msa_path": None,
+                        "templates": [
+                            {
+                                "path": "templates/receptor_xtal.cif",
+                                "chain_id": "A",
+                                "min_identity": 0.3,
+                                "min_coverage": 0.2,
+                                "force": False,
+                                "force_threshold_angstrom": None,
+                            }
+                        ],
                     }
                 ],
                 "ligands_path": "ligands.sdf",

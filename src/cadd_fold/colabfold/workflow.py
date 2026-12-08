@@ -68,18 +68,66 @@ class ColabFoldSearchWorkflow(Workflow):
 
     def __init__(self, config: ColabFoldSearchConfig, **_compat: Any):
         self.config = config
+        self._query_cache: list[SearchQuery] | None = None
+
+    @property
+    def queries(self) -> list[SearchQuery]:
+        """Inline and FASTA queries (FASTA files are read once per workflow object)."""
+        if self._query_cache is None:
+            self._query_cache = self.config.search_queries()
+        return self._query_cache
+
+    def _review_fasta(self) -> list[dict[str, Any]]:
+        """Digest of every FASTA file, so execution reads the reviewed queries.
+
+        Raises:
+            ValueError: If a FASTA file is missing.
+        """
+        missing = [str(path) for path in self.config.fasta_paths if not path.is_file()]
+        if missing:
+            raise ValueError(f"FASTA file not found: {', '.join(missing)}")
+        return [{"path": str(path), "sha256": file_sha256(path)} for path in self.config.fasta_paths]
+
+    def _verify_fasta(self, reviewed: dict[str, Any]) -> None:
+        """Re-read the FASTA queries and require the reviewed file contents.
+
+        Raises:
+            InputChangedError: If a FASTA file differs from the one reviewed at submission.
+        """
+        records = reviewed.get("fasta")
+        if records is None:
+            if self.config.fasta_paths:
+                raise InputChangedError("FASTA inputs were not reviewed at submission")
+            return
+        before = self._review_fasta()
+        self._query_cache = None
+        queries = self.queries
+        if before != records or self._review_fasta() != records:
+            raise InputChangedError("A FASTA file of fasta_paths changed after review")
+        names = [query.name for query in queries]
+        if reviewed.get("queries") is not None and names != reviewed["queries"]:
+            raise InputChangedError("The query set differs from the one reviewed at submission")
 
     def _default_run_directory(self, job_id: str) -> Path:
         return Path(self.config.run_directory or default_run_directory("runs", job_id)).resolve()
 
     # ------------------------------------------------------------------ preflight
     def preflight(self) -> dict[str, Any]:
-        """Resolve databases and record the reviewed identities.
+        """Read the queries, resolve databases and record the reviewed identities.
 
         Raises:
-            ValueError: For missing, modified or incompatible databases.
+            ValueError: For malformed FASTA inputs and missing, modified or incompatible databases.
         """
-        reviewed: dict[str, Any] = {"colabfold_env_pack_sha256": pack_digest(self.config.colabfold_env_pack_path)}
+        fasta = self._review_fasta()
+        self._query_cache = None
+        queries = self.queries
+        if self._review_fasta() != fasta:
+            raise ValueError("A FASTA file of fasta_paths changed while it was read; resubmit")
+        reviewed: dict[str, Any] = {
+            "colabfold_env_pack_sha256": pack_digest(self.config.colabfold_env_pack_path),
+            "fasta": fasta,
+            "queries": [query.name for query in queries],
+        }
         if self.config.msa.mode == "server":
             logger.warning(
                 "msa.mode server: %d protein sequences will be sent to %s",
@@ -125,7 +173,7 @@ class ColabFoldSearchWorkflow(Workflow):
             metadata={
                 "section": "fold",
                 "job_name": self.config.job_name,
-                "queries": [query.name for query in self.config.queries],
+                "queries": [query.name for query in self.queries],
                 "msa_mode": self.config.msa.mode,
                 "reviewed_inputs": reviewed,
             },
@@ -137,7 +185,7 @@ class ColabFoldSearchWorkflow(Workflow):
 
     def _unique_sequences(self) -> list[str]:
         seen: dict[str, None] = {}
-        for query in self.config.queries:
+        for query in self.queries:
             for chain in query.chains:
                 seen.setdefault(chain.sequence, None)
         return list(seen)
@@ -150,7 +198,7 @@ class ColabFoldSearchWorkflow(Workflow):
         cached request needs no search job.
         """
         if self.config.msa_cache_dir is None:
-            return len(self._unique_sequences()) + sum(1 for q in self.config.queries if q.heteromer)
+            return len(self._unique_sequences()) + sum(1 for q in self.queries if q.heteromer)
         reviewed = self.preflight()
         databases = reviewed.get("databases", {})
         root = cache_root or self.config.environment_cache_dir or default_environment_cache_root(None)
@@ -178,6 +226,7 @@ class ColabFoldSearchWorkflow(Workflow):
         manifest: dict[str, Any] | None = None
         try:
             reviewed = job.metadata.get("reviewed_inputs") or self.preflight()
+            self._verify_fasta(reviewed)
             databases = self._verify_databases(reviewed)
             with self._environment(reviewed, context) as (environment, producer):
                 identity = self._identity(databases, producer)
@@ -186,7 +235,7 @@ class ColabFoldSearchWorkflow(Workflow):
             manifest = self._materialize(targets, output, identity)
             metrics.update(
                 {
-                    "queries": len(self.config.queries),
+                    "queries": len(self.queries),
                     "sequences": len({s for t in targets if t.kind == "unpaired" for s in t.sequences}),
                     "paired_compositions": sum(1 for t in targets if t.kind == "paired"),
                     "cache_hits": cached,
@@ -281,7 +330,7 @@ class ColabFoldSearchWorkflow(Workflow):
         uniref_only = {k: v for k, v in identity.items() if k != "databases"}
         if "databases" in identity:
             uniref_only["databases"] = {"uniref": identity["databases"]["uniref"]}
-        for query in self.config.queries:
+        for query in self.queries:
             if not query.heteromer:
                 continue
             composition = canonical_composition(query)
@@ -479,7 +528,7 @@ class ColabFoldSearchWorkflow(Workflow):
             return file_sha256(destination)
 
         queries = []
-        for query in self.config.queries:
+        for query in self.queries:
             composition = canonical_composition(query) if query.heteromer else ()
             pair = paired.get(composition)
             chains = []

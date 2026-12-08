@@ -59,6 +59,13 @@ from ..msa import assign_from_manifest, validate_msa
 from ..qc import QCOutcome, classify
 from ..runtime import InputChangedError, pack_environment, stage_verified_file
 from ..structures import StructureParseError, read_complex, write_receptor_pdb
+from ..templates import (
+    TEMPLATE_VARIANTS,
+    PreparedTemplate,
+    TemplateError,
+    align_template,
+    prepare_templates,
+)
 from .config import PredictConfig
 
 LOGGER_NAME = "cadd_fold.predict"
@@ -118,6 +125,7 @@ class PredictWorkflow(Workflow):
                 msas[str(chain.unpaired_msa_path)] = validate_msa(chain.unpaired_msa_path, chain.sequence)
             if chain.paired_msa_path is not None:
                 msas[str(chain.paired_msa_path)] = validate_msa(chain.paired_msa_path, chain.sequence)
+        templates = self._review_templates()
         engines = []
         for settings in self.config.enabled_engines():
             assets: dict[str, dict[str, Any]] = {}
@@ -151,9 +159,73 @@ class PredictWorkflow(Workflow):
             "ligands": {"path": str(self.config.ligands_path), "sha256": file_sha256(Path(self.config.ligands_path))},
             "msas": msas,
             "msa_manifest": msa_manifest,
+            "templates": templates,
             "engines": engines,
         }
         return microstates, reviewed
+
+    def _review_templates(self) -> list[dict[str, Any]]:
+        """Align every configured template to its chain and record its reviewed digest.
+
+        Raises:
+            ValueError: For a missing, unreadable or non-matching template.
+        """
+        records: list[dict[str, Any]] = []
+        for index, chain in enumerate(self.config.protein_chains):
+            for spec in chain.templates:
+                if not spec.path.is_file():
+                    raise ValueError(f"Template {spec.path} not found (chain {','.join(chain.chain_ids)})")
+                try:
+                    alignment = align_template(spec, chain.sequence)
+                except TemplateError as error:
+                    raise ValueError(f"Chain {','.join(chain.chain_ids)}: {error}") from error
+                records.append(
+                    {"entity_index": index, "path": str(spec.path), "sha256": file_sha256(spec.path),
+                     **alignment.record()}
+                )
+        return records
+
+    def _prepare_templates(self, reviewed: dict[str, Any], output: Path) -> dict[int, tuple[PreparedTemplate, ...]]:
+        """Retain each reviewed template, verify its digest and write its normalized variants.
+
+        Returns:
+            dict: Entity index to its prepared templates, in configuration order.
+
+        Raises:
+            InputChangedError: If a template differs from the reviewed one.
+        """
+        configured = [(index, spec) for index, chain in enumerate(self.config.protein_chains)
+                      for spec in chain.templates]
+        records = reviewed.get("templates") or []
+        if len(records) != len(configured):
+            raise InputChangedError(
+                f"{len(configured)} templates are configured but {len(records)} were reviewed at submission"
+            )
+        root = output / "inputs" / "templates"
+        prepared: dict[int, list[PreparedTemplate]] = {}
+        for (index, spec), record in zip(configured, records):
+            if record["entity_index"] != index or record["path"] != str(spec.path):
+                raise InputChangedError(f"Template {spec.path} does not match the reviewed template record")
+            retained = root / "source" / f"{record['sha256'][:16]}_{spec.path.name}"
+            retained.parent.mkdir(parents=True, exist_ok=True)
+            copy_verified(spec.path, retained)
+            digest = file_sha256(retained)
+            if digest != record["sha256"]:
+                raise InputChangedError(
+                    f"Template {spec.path} changed after review (sha256 {digest}, reviewed {record['sha256']})"
+                )
+            chain = self.config.protein_chains[index]
+            (template,) = prepare_templates(
+                [spec.model_copy(update={"path": retained})], chain.sequence, chain.chain_ids[0],
+                root / "normalized", variants=TEMPLATE_VARIANTS,
+            )
+            prepared.setdefault(index, []).append(template)
+            logger.info(
+                "Template %s for chain %s: identity %.3f over %.1f%% of the sequence",
+                spec.path.name, ",".join(chain.chain_ids), template.alignment.identity,
+                100 * template.alignment.coverage,
+            )
+        return {index: tuple(items) for index, items in prepared.items()}
 
     def prepare_job(self) -> Job:
         """Validate inputs, then create and register the job with reviewed digests."""
@@ -203,7 +275,8 @@ class PredictWorkflow(Workflow):
                 logger.warning("No reviewed-input record; reviewing inputs now")
                 _, reviewed = self.preflight()
             microstates = self._retain_ligands(reviewed, output)
-            requests = self._requests(microstates, reviewed)
+            templates = self._prepare_templates(reviewed, output)
+            requests = self._requests(microstates, reviewed, templates)
             cache_root = self.config.environment_cache_dir or default_environment_cache_root(
                 context.scratch_dir if context.allocated_runtime else None
             )
@@ -265,8 +338,14 @@ class PredictWorkflow(Workflow):
             )
         return load_microstates(library, id_property=self.config.ligand_id_property)
 
-    def _requests(self, microstates: list[Microstate], reviewed: dict[str, Any]) -> list[ComplexRequest]:
+    def _requests(
+        self,
+        microstates: list[Microstate],
+        reviewed: dict[str, Any],
+        templates: dict[int, tuple[PreparedTemplate, ...]] | None = None,
+    ) -> list[ComplexRequest]:
         msas = reviewed["msas"]
+        templates = templates or {}
         chains = tuple(
             ChainInput(
                 chain_ids=tuple(chain.chain_ids),
@@ -275,8 +354,9 @@ class PredictWorkflow(Workflow):
                 paired_msa=Path(chain.paired_msa_path) if chain.paired_msa_path else None,
                 unpaired_msa_sha256=msas.get(str(chain.unpaired_msa_path)) if chain.unpaired_msa_path else None,
                 paired_msa_sha256=msas.get(str(chain.paired_msa_path)) if chain.paired_msa_path else None,
+                templates=templates.get(index, ()),
             )
-            for chain in self.config.protein_chains
+            for index, chain in enumerate(self.config.protein_chains)
         )
         # Chains without an MSA fall back to their query sequence; MSAs of the
         # other chains are still used. Only an all-missing set disables MSAs.
@@ -359,6 +439,9 @@ class PredictWorkflow(Workflow):
                 engine.note_unsupported(
                     "cross-chain MSA pairing: no unpaired alignments are available; single sequences are used"
                 )
+            if not engine.capabilities().templates and any(chain.templates for request in requests
+                                                           for chain in request.chains):
+                engine.note_unsupported("structural templates: the engine accepts none; predicted without them")
             inputs = engine.write_inputs(requests, engine_root / "inputs")
             native_out.mkdir(parents=True, exist_ok=True)
             invocations = engine.invocations(environment, inputs, native_out)

@@ -51,7 +51,8 @@ def search_env(tmp_path, monkeypatch):
         counter["run"] += 1
         values = {
             "queries": queries
-            or [
+            if queries is not None
+            else [
                 {"name": "mono", "chains": [{"chain_ids": ["A"], "sequence": SEQUENCE}]},
                 {"name": "complex", "chains": [{"chain_ids": ["A", "B"], "sequence": SEQUENCE},
                                                {"chain_ids": ["C"], "sequence": PARTNER}]},
@@ -374,3 +375,91 @@ def test_failed_paired_search_keeps_cached_unpaired_alignments(search_env, monke
     assert resumed.status == JobStatus.COMPLETED, resumed.metrics
     assert resumed.metrics["cache_hits"] == 2 and resumed.metrics["searched"] == 1
     assert [c["kind"] for c in _calls(root)] == ["unpaired", "paired"]
+
+
+# ---------------------------------------------------------------------------------------- FASTA input
+def test_read_fasta_follows_the_colabfold_conventions(tmp_path):
+    import gzip
+
+    from cadd_fold.sequences import read_fasta
+
+    text = (
+        "; comment\n"
+        f">sp|P00720|ENLYS_BPT4 T4 lysozyme\n{SEQUENCE[:30]}\n{SEQUENCE[30:].lower()}*\n"
+        f">complex\n{SEQUENCE}:{PARTNER}:\n{SEQUENCE}\n"
+    )
+    for path in (tmp_path / "in.fasta", tmp_path / "in.fasta.gz"):
+        if path.suffix == ".gz":
+            with gzip.open(path, "wt") as handle:
+                handle.write(text)
+        else:
+            path.write_text(text)
+        mono, complex_ = read_fasta(path)
+        assert mono.name == "sp_P00720_ENLYS_BPT4" and mono.chains == ((("A",), SEQUENCE),)
+        assert mono.header.startswith("sp|P00720") and mono.line == 2
+        # Identical chains become copies of one entity; chain ids follow chain order.
+        assert complex_.chains == ((("A", "C"), SEQUENCE), (("B",), PARTNER))
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (f"{SEQUENCE}\n", "before the first"),
+        (">a\n\n>b\nMK\n", "empty chain"),
+        (f">a\n{SEQUENCE}::{PARTNER}\n", "empty chain"),
+        (">a\nMK1\n", "chain 1: sequence must contain"),
+        (">a x\nMK\n>a y\nMV\n", "repeats the record at line 1"),
+        (">|||\nMK\n", "no usable name"),
+        ("", "no FASTA records"),
+    ],
+)
+def test_read_fasta_rejects_malformed_input(tmp_path, text, message):
+    from cadd_fold.sequences import read_fasta
+
+    path = tmp_path / "bad.fasta"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=message):
+        read_fasta(path)
+
+
+def test_fasta_queries_search_like_inline_queries(search_env):
+    make, root = search_env["make"], search_env["root"]
+    fasta = root / "targets.fasta"
+    fasta.write_text(f">mono\n{SEQUENCE}\n>complex\n{SEQUENCE}:{SEQUENCE}:{PARTNER}\n")
+    job, result = _run(make(queries=[], fasta_paths=[fasta]))
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    assert result.metrics["queries"] == 2 and result.metrics["sequences"] == 2
+    assert result.metrics["paired_compositions"] == 1
+    manifest = json.loads(Path(result.paths["msa_manifest"]).read_text())
+    assert [query["name"] for query in manifest["queries"]] == ["mono", "complex"]
+    reviewed = job.metadata["reviewed_inputs"]
+    assert reviewed["fasta"] == [{"path": str(fasta), "sha256": hashlib.sha256(fasta.read_bytes()).hexdigest()}]
+    assert reviewed["queries"] == ["mono", "complex"]
+    # The same alignments as the inline declaration: everything is a cache hit.
+    _, inline = _run(make())
+    assert inline.metrics["cache_hits"] == 3 and inline.metrics["searched"] == 0
+
+
+def test_fasta_queries_combine_with_inline_queries_and_are_verified(search_env):
+    from cadd_fold.colabfold import ColabFoldSearchWorkflow
+
+    make, root = search_env["make"], search_env["root"]
+    fasta = root / "more.fasta"
+    fasta.write_text(f">partner\n{PARTNER}\n")
+    workflow = ColabFoldSearchWorkflow(make(fasta_paths=[fasta]))
+    assert [query.name for query in workflow.queries] == ["mono", "complex", "partner"]
+
+    clash = root / "clash.fasta"
+    clash.write_text(f">mono\n{PARTNER}\n")
+    with pytest.raises(ValueError, match="also declared in queries"):
+        ColabFoldSearchWorkflow(make(fasta_paths=[clash])).prepare_job()
+    with pytest.raises(ValueError, match="not found"):
+        ColabFoldSearchWorkflow(make(fasta_paths=[root / "absent.fasta"])).prepare_job()
+    with pytest.raises(ValueError, match="at least one query"):
+        make(queries=[])
+
+    job = workflow.prepare_job()
+    fasta.write_text(f">partner\n{PARTNER}A\n")
+    result = ColabFoldSearchWorkflow(workflow.config).run(job)
+    assert result.status == JobStatus.FAILED
+    assert "changed after review" in result.metrics["error"]

@@ -274,6 +274,20 @@ def test_preparation_rejects_missing_msas(cofoldia_config):
         CofoldiaWorkflow(config).prepare_job()
 
 
+def test_preparation_rejects_unusable_templates(cofoldia_config, predict_inputs):
+    from conftest import write_template
+
+    from cadd_fold.cofoldia import CofoldiaWorkflow
+
+    unrelated = write_template(predict_inputs["root"] / "unrelated.cif", "GSHMKVLAAGIVGLPNVGKSTLFNALT" * 2)
+    for path, message in ((unrelated, "identity"), (predict_inputs["root"] / "absent.cif", "not found")):
+        config = cofoldia_config(protein_chains=[{"chain_ids": ["A"], "sequence": SEQUENCE,
+                                                  "unpaired_msa_path": str(predict_inputs["msa"]),
+                                                  "templates": [{"path": str(path)}]}])
+        with pytest.raises(ValueError, match=message):
+            CofoldiaWorkflow(config).prepare_job()
+
+
 def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkeypatch):
     from conftest import build_tool_pack
     from test_colabfold_search import install_fake_database

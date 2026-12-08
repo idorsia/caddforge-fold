@@ -18,6 +18,12 @@ Not supported by the RF3 inference API and therefore reported in provenance
 rather than silently dropped: pocket constraints (RF3 places the ligand
 unconditioned).
 
+Templates: RF3 conditions a chain on known coordinates of the input structure
+(``template_selection``). A templated chain is therefore given as the
+``identical`` normalized template (only residues identical to the declared
+sequence, entity sequence equal to the declared sequence) with unresolved
+residues added without coordinates; one template per chain.
+
 Early stopping is disabled by default: RF3 otherwise writes no structure for
 examples whose first-recycle pLDDT is below its threshold, which would make the
 ensemble incomplete.
@@ -50,6 +56,7 @@ from .settings import EngineSettingsBase, reject_owned_options
 
 RANKING_METRIC = "ranking_score"
 INPUTS_FILE = "inputs.json"
+TEMPLATE_DIRECTORY = "templates"
 #: TaxIDs given to ColabFold's paired rows; offset keeps them distinct from real NCBI ids.
 PAIRED_TAXID_OFFSET = 900_000_000
 _OWNED_OVERRIDES = {
@@ -156,7 +163,8 @@ class RF3Engine(BaseEngine):
 
     def capabilities(self) -> EngineCapabilities:
         """No pocket constraint; pairing through header TaxIDs; one seed per process."""
-        return EngineCapabilities(pocket_constraint=False, paired_msa=True, seeds_per_invocation=1)
+        return EngineCapabilities(pocket_constraint=False, paired_msa=True, seeds_per_invocation=1,
+                                  templates=True, template_variant="identical")
 
     # ------------------------------------------------------------------ inputs
     def _paired_a3ms(self, request: ComplexRequest, root: Path) -> dict[int, Path]:
@@ -214,25 +222,53 @@ class RF3Engine(BaseEngine):
                     "ColabFold alignments do not carry, so entities are aligned unpaired"
                 )
             components: list[dict[str, Any]] = []
+            templated: list[str] = []
             for index, chain in enumerate(request.chains):
                 msa: Path | None = None
                 if request.use_msas and chain.unpaired_msa is not None:
                     msa = derived.get(index) or self.stage_alignment(
                         chain.unpaired_msa, chain.unpaired_msa_sha256, msa_root, "unpaired", "unpaired.a3m")
+                template = self._template(chain, directory / TEMPLATE_DIRECTORY)
                 for chain_id in chain.chain_ids:
-                    component: dict[str, Any] = {"seq": chain.sequence, "chain_id": chain_id}
-                    if msa is not None:
-                        component["msa_path"] = str(msa)
+                    component: dict[str, Any]
+                    if template is not None:
+                        # The normalized structure is this chain's input: its entity sequence is the
+                        # declared sequence; unresolved residues are added without coordinates.
+                        component = {"path": str(template), "chain_id": chain_id,
+                                     "custom_parse_kwargs": {"add_missing_atoms": True}}
+                        if msa is not None:
+                            component["msa_paths"] = {chain_id: str(msa)}
+                        templated.append(chain_id)
+                    else:
+                        component = {"seq": chain.sequence, "chain_id": chain_id}
+                        if msa is not None:
+                            component["msa_path"] = str(msa)
                     components.append(component)
             components.append({"smiles": request.microstate.smiles, "chain_id": request.ligand_chain})
             if request.pocket:
                 self.note_unsupported(
                     "pocket constraint: the RF3 inference API accepts none; ligand placement is unconditioned"
                 )
-            examples.append({"name": request.query_id, "components": components})
+            example: dict[str, Any] = {"name": request.query_id, "components": components}
+            if templated:
+                example["template_selection"] = templated
+            examples.append(example)
         path = directory / INPUTS_FILE
         path.write_text(json.dumps(examples, indent=2), encoding="utf-8")
         return path
+
+    def _template(self, chain: Any, root: Path) -> Path | None:
+        """Staged template of one entity: RF3 conditions a chain on one input structure."""
+        if not chain.templates:
+            return None
+        if len(chain.templates) > 1:
+            self.note_unsupported(
+                f"additional templates for chain {','.join(chain.chain_ids)}: RF3 templates a chain from one "
+                "input structure, so only the first configured template is used"
+            )
+        if any(template.force for template in chain.templates):
+            self.note_unsupported("template force: RF3 has no template steering potential")
+        return self.stage_template(chain.templates[0], root)
 
     # ------------------------------------------------------------------ execution
     def overrides(self, inputs: Path, output_dir: Path, seed: int) -> list[str]:
@@ -331,5 +367,6 @@ class RF3Engine(BaseEngine):
             "unsupported_inputs": list(self.unsupported_inputs),
             "staged_msas": self.staged_msa_provenance(),
             "derived_msas": list(self.derived_msas),
+            "templates": list(self.staged_templates),
             "extra_overrides": list(settings.extra_overrides),
         }

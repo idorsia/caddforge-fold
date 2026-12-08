@@ -6,6 +6,7 @@ geometry and the ``FAKE_OF3_*`` failure injections). Additional variables:
 - FAKE_OF3_SKIP_QUERY: comma-separated queries without output.
 - FAKE_OF3_EXIT_CODE: process exit code after writing outputs.
 - FAKE_OF3_SAMPLES_WRITTEN: write only this many samples per seed.
+- FAKE_OF3_REJECT_TEMPLATE: template stems the preprocessor log does not select.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import sys
 from pathlib import Path
 
 import yaml
-from fake_structures import build_complex, env_set
+from fake_structures import build_complex, env_set, template_record
 
 
 def main() -> int:
@@ -33,14 +34,37 @@ def main() -> int:
     parser.add_argument("--output_dir", type=Path, required=True)
     args = parser.parse_args()
     assert args.command == "predict"
-    assert args.use_msa_server == "false" and args.use_templates == "false"
+    assert args.use_msa_server == "false"
     assert args.inference_ckpt_path.is_file()
     runner = yaml.safe_load(args.runner_yaml.read_text())
     queries = json.loads(args.query_json.read_text())["queries"]
+    templated = [entry for query in queries.values() for entry in query["chains"] if "template_cif_paths" in entry]
+    assert args.use_templates == ("true" if templated else "false"), args.use_templates
+    templates = {}
+    if templated:
+        settings = runner["template_preprocessor_settings"]
+        assert settings["fetch_missing_structures"] is False and settings["structure_file_format"] == "cif"
+        structures = Path(settings["structure_directory"])
+        logs = Path(settings["output_directory"]) / "template_logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for entry in templated:
+            assert len(entry["template_cif_paths"]) == len(entry["template_cif_chain_ids"])
+            for path, chain_id in zip(entry["template_cif_paths"], entry["template_cif_chain_ids"]):
+                path = Path(path)
+                # CIF-direct templates are resolved by stem in the structure directory.
+                assert (structures / f"{path.stem}.cif").is_file(), f"{path.stem} not in {structures}"
+                record = template_record(path)
+                assert chain_id in record["chains"]
+                templates[path.stem] = record
+                if path.stem not in env_set("FAKE_OF3_REJECT_TEMPLATE"):
+                    lines.append(f"Selected chain {chain_id} from {path.stem} (seq_id=1.000, q_cov=1.000)")
+        (logs / f"{os.getpid()}.log").write_text("\n".join(lines) + "\n")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "environment.json").write_text(json.dumps(dict(os.environ)))
     (args.output_dir / "invocation.json").write_text(
-        json.dumps({"checkpoint": str(args.inference_ckpt_path), "query_json": str(args.query_json)})
+        json.dumps({"checkpoint": str(args.inference_ckpt_path), "query_json": str(args.query_json),
+                    "templates": templates})
     )
     samples_written = int(os.environ.get("FAKE_OF3_SAMPLES_WRITTEN", args.num_diffusion_samples))
     for query_id, query in queries.items():

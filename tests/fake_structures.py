@@ -12,6 +12,7 @@ engine-specific prefix (for example ``FAKE_OF3``) inject failures:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import gemmi
 import numpy as np
@@ -28,6 +29,24 @@ THREE = {
 def env_set(name: str) -> set[str]:
     """Comma-separated values of an environment variable."""
     return {value for value in os.environ.get(name, "").split(",") if value}
+
+
+def template_record(path: Path) -> dict:
+    """What a fake engine checks of a normalized template: a single-chain mmCIF numbered
+    on the declared sequence, with an entity sequence and a release date."""
+    assert path.is_file(), f"missing template {path}"
+    assert path.suffix == ".cif", path
+    block = gemmi.cif.read(str(path)).sole_block()
+    canonical = block.find_value("_entity_poly.pdbx_seq_one_letter_code_can")
+    assert canonical, f"{path} lacks _entity_poly.pdbx_seq_one_letter_code_can"
+    assert block.find_values("_pdbx_poly_seq_scheme.asym_id"), f"{path} lacks _pdbx_poly_seq_scheme"
+    assert block.find_value("_pdbx_audit_revision_history.revision_date"), f"{path} lacks a release date"
+    structure = gemmi.read_structure(str(path))
+    chains = [chain.name for chain in structure[0]]
+    numbers = [residue.seqid.num for residue in structure[0][0]]
+    assert numbers == sorted(set(numbers)) and numbers[0] >= 1 and numbers[-1] <= len(canonical), path
+    return {"name": path.name, "chains": chains, "sequence": gemmi.cif.as_string(canonical),
+            "residues": len(numbers)}
 
 
 def build_complex(

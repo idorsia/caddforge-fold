@@ -55,8 +55,12 @@ entries of `fold/databases` (`openfold3_weights`, `boltz2_weights`, `rf3_weights
 - All infrastructure paths are ordinary job-config fields; there are no site
   defaults.
 - Execution is local by default: local MSA search, no template search, no runtime
-  weight downloads. An MSA server is used only with `msa.mode: server` and an
-  explicit `msa.server_url`. Offline environment variables and proxy settings for
+  weight downloads. Structural templates are used only when listed in
+  `protein_chains[].templates` (user-supplied PDB/mmCIF, aligned to the declared
+  sequence, which stays authoritative). An MSA server is used only with
+  `msa.mode: server` and an explicit `msa.server_url`. `fold/colabfold-search`
+  also reads queries from FASTA files (`fasta_paths`; `:` separates the chains of
+  a complex). Offline environment variables and proxy settings for
   engine subprocesses are best-effort measures, not enforced isolation.
 - The prepared ligand SDF is authoritative for chemistry. Predicted coordinates are
   mapped onto it; bond orders, charges and hydrogens are restored from it.

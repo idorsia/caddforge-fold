@@ -17,7 +17,7 @@ import os
 import sys
 from pathlib import Path
 
-from fake_structures import build_complex
+from fake_structures import build_complex, template_record
 
 
 def main() -> int:
@@ -33,19 +33,34 @@ def main() -> int:
     samples = int(overrides["diffusion_batch_size"])
     examples = json.loads(Path(overrides["inputs"]).read_text())
     seen = {}
+    templates: dict[str, dict] = {}
     for example in examples:
         name = example["name"]
         proteins, msas = [], {}
         for component in example["components"]:
-            if "seq" in component:
-                proteins.append((component["chain_id"], component["seq"]))
-                if "msa_path" in component:
-                    path = Path(component["msa_path"])
+            if "seq" in component or "path" in component:
+                if "path" in component:
+                    assert component.get("custom_parse_kwargs") == {"add_missing_atoms": True}, component
+                    record = template_record(Path(component["path"]))
+                    assert len(record["chains"]) == 1
+                    sequence = record["sequence"]
+                    templates[f"{name}:{component['chain_id']}"] = record
+                    msa_paths = component.get("msa_paths", {})
+                    assert set(msa_paths) <= {component["chain_id"]}, msa_paths
+                    msa = msa_paths.get(component["chain_id"])
+                else:
+                    sequence = component["seq"]
+                    msa = component.get("msa_path")
+                proteins.append((component["chain_id"], sequence))
+                if msa is not None:
+                    path = Path(msa)
                     assert path.is_file(), f"missing MSA {path}"
                     msas[component["chain_id"]] = [line.strip() for line in path.read_text().splitlines()
                                                    if line.startswith(">")]
             else:
                 ligand = component
+        templated = {key.split(":", 1)[1] for key in templates if key.startswith(f"{name}:")}
+        assert set(example.get("template_selection", [])) == templated, (example.get("template_selection"), templated)
         seen[name] = msas
         for index in range(samples):
             stem = f"{name}_seed-{seed}_sample-{index}"
@@ -60,7 +75,7 @@ def main() -> int:
     log = out / "invocation.json"
     out.mkdir(parents=True, exist_ok=True)
     previous = json.loads(log.read_text()) if log.is_file() else []
-    previous.append({"overrides": overrides, "msa_headers": seen})
+    previous.append({"overrides": overrides, "msa_headers": seen, "templates": templates})
     log.write_text(json.dumps(previous))
     return 0
 

@@ -11,7 +11,7 @@ from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..runtime import node_local_path
-from ..sequences import normalize_sequence, validate_chain_ids
+from ..sequences import normalize_sequence, read_fasta, validate_chain_ids
 
 _QUERY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -177,7 +177,19 @@ class ColabFoldSearchConfig(BaseConfig):
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
-    queries: list[SearchQuery] = Field(min_length=1)
+    queries: list[SearchQuery] = Field(
+        default_factory=list,
+        description="Queries declared inline; combined with the records of fasta_paths.",
+    )
+    fasta_paths: list[Path] = Field(
+        default_factory=list,
+        description=(
+            "FASTA files whose records are additional queries: the header's first word is the "
+            "query name (other characters than letters, digits, '_', '.', '-' become '_'); "
+            "':' separates the chains of a complex (ColabFold convention), which get chain "
+            "ids A, B, ... with identical chains as copies of one entity."
+        ),
+    )
     msa: MSAMode = Field(default_factory=MSAMode)
     databases_dir: Path | None = Field(
         default=None, description="fold/databases installation directory (local mode)."
@@ -201,6 +213,14 @@ class ColabFoldSearchConfig(BaseConfig):
     def _paths(cls, value: Path | None) -> Path | None:
         return None if value is None else _expand(value)
 
+    @field_validator("fasta_paths")
+    @classmethod
+    def _fasta_paths(cls, value: list[Path]) -> list[Path]:
+        paths = [_expand(path) for path in value]
+        if len(set(paths)) != len(paths):
+            raise ValueError("fasta_paths must be unique")
+        return paths
+
     @field_validator("environment_cache_dir")
     @classmethod
     def _node_local(cls, value: Path | None) -> Path | None:
@@ -208,6 +228,8 @@ class ColabFoldSearchConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate(self) -> ColabFoldSearchConfig:
+        if not self.queries and not self.fasta_paths:
+            raise ValueError("Declare at least one query in queries or fasta_paths")
         names = [query.name for query in self.queries]
         if len(set(names)) != len(names):
             raise ValueError("Query names must be unique")
@@ -217,6 +239,35 @@ class ColabFoldSearchConfig(BaseConfig):
             if self.search.use_env and self.databases.environmental is None:
                 raise ValueError("search.use_env requires databases.environmental (or set use_env: false)")
         return self
+
+    def search_queries(self) -> list[SearchQuery]:
+        """Inline queries followed by the records of every FASTA file, in order.
+
+        FASTA files are read when called (submission and execution, which verifies
+        the reviewed digests), not when the configuration is validated.
+
+        Raises:
+            ValueError: For unreadable or malformed FASTA files and duplicate names.
+        """
+        queries = list(self.queries)
+        origin = {query.name: "queries" for query in queries}
+        for path in self.fasta_paths:
+            if not path.is_file():
+                raise ValueError(f"FASTA file not found: {path}")
+            for record in read_fasta(path):
+                if record.name in origin:
+                    raise ValueError(
+                        f"{path}:{record.line}: query name {record.name!r} is also declared in {origin[record.name]}"
+                    )
+                origin[record.name] = f"{path}:{record.line}"
+                try:
+                    queries.append(SearchQuery(
+                        name=record.name,
+                        chains=[SearchChain(chain_ids=list(ids), sequence=sequence) for ids, sequence in record.chains],
+                    ))
+                except ValueError as error:
+                    raise ValueError(f"{path}:{record.line}: {error}") from error
+        return queries
 
     @classmethod
     def example_dict(cls) -> dict[str, Any]:
@@ -233,6 +284,7 @@ class ColabFoldSearchConfig(BaseConfig):
                     }
                 ],
                 "databases_dir": "/path/to/colabfold/databases",
+                "fasta_paths": ["sequences/targets.fasta"],
                 "colabfold_env_pack_path": "/path/to/envs/cadd-fold-colabfold-1.6.3.tar.gz",
                 "msa_cache_dir": "/path/to/colabfold/msa_cache",
             }

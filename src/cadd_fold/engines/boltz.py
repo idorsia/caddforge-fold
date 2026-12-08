@@ -55,6 +55,7 @@ RANKING_METRIC = "confidence_score"
 MAX_PAIRED_ROWS = 8192
 MAX_MSA_ROWS = 16384
 INPUTS_DIRECTORY = "inputs"
+TEMPLATE_DIRECTORY = "templates"
 _OWNED_OPTIONS = {
     "--out_dir": "the adapter",
     "--cache": "the adapter (verified assets)",
@@ -207,7 +208,8 @@ class BoltzEngine(BaseEngine):
 
     def capabilities(self) -> EngineCapabilities:
         """Pocket constraints and explicitly paired MSAs (CSV); one seed per process."""
-        return EngineCapabilities(pocket_constraint=True, paired_msa=True, seeds_per_invocation=1)
+        return EngineCapabilities(pocket_constraint=True, paired_msa=True, seeds_per_invocation=1,
+                                  templates=True, template_variant="aligned")
 
     # ------------------------------------------------------------------ assets
     def prepare(self, work_dir: Path, cache_root: Path) -> None:
@@ -292,6 +294,9 @@ class BoltzEngine(BaseEngine):
                 sequences.append({"protein": {"id": ids, "sequence": chain.sequence, "msa": msa}})
             sequences.append({"ligand": {"id": request.ligand_chain, "smiles": request.microstate.smiles}})
             document: dict[str, Any] = {"version": 1, "sequences": sequences}
+            templates = self._templates(request, directory / TEMPLATE_DIRECTORY)
+            if templates:
+                document["templates"] = templates
             if request.pocket and self.settings.use_pocket_constraint:
                 document["constraints"] = [
                     {
@@ -307,7 +312,22 @@ class BoltzEngine(BaseEngine):
                                                               encoding="utf-8")
         return inputs
 
-    # ------------------------------------------------------------------ execution
+    def _templates(self, request: ComplexRequest, root: Path) -> list[dict[str, Any]]:
+        """Boltz-2 ``templates`` entries: each normalized template bound to every copy of its entity."""
+        entries: list[dict[str, Any]] = []
+        for chain in request.chains:
+            for template in chain.templates:
+                entry: dict[str, Any] = {
+                    "cif": str(self.stage_template(template, root)),
+                    # Explicit matching: every copy is templated by the normalized chain.
+                    "chain_id": list(chain.chain_ids),
+                    "template_id": [template.query_chain_id] * len(chain.chain_ids),
+                }
+                if template.force:
+                    entry["force"] = True
+                    entry["threshold"] = template.force_threshold_angstrom
+                entries.append(entry)
+        return entries
     def invocations(self, environment: PackedEnvironment, inputs: Path, output_dir: Path) -> list[EngineInvocation]:
         """One ``boltz predict`` process per seed over all inputs."""
         if self.cache_dir is None:
@@ -399,5 +419,6 @@ class BoltzEngine(BaseEngine):
             "unsupported_inputs": list(self.unsupported_inputs),
             "staged_msas": self.staged_msa_provenance(),
             "derived_msas": list(self.derived_msas),
+            "templates": list(self.staged_templates),
             "extra_args": list(settings.extra_args),
         }

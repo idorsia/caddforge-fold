@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from ..engines.registry import EngineSettings, engine_ids, example_settings
 from ..runtime import node_local_path
 from ..sequences import normalize_sequence, validate_chain_ids
+from ..templates import TemplateSpec
 
 LIGAND_CHAIN_CANDIDATES = ("L", "Z", "Y", "X", "W", "V")
 
@@ -32,6 +33,14 @@ class ProteinChain(BaseModel):
     paired_msa_path: Path | None = Field(
         default=None,
         description="Paired A3M (heteromers only); rows pair across entities.",
+    )
+    templates: list[TemplateSpec] = Field(
+        default_factory=list,
+        description=(
+            "User-supplied structural templates (PDB/mmCIF) for this entity, for example a crystal "
+            "structure of the receptor. Each is aligned to the sequence above and normalized once; "
+            "never downloaded. OpenFold3 and Boltz-2 use every template, RF3 the first."
+        ),
     )
 
     @field_validator("sequence")
@@ -216,6 +225,16 @@ class PredictConfig(BaseConfig):
                         "sequence": "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQ",
                         "unpaired_msa_path": "msas/receptor_A.a3m",
                         "paired_msa_path": None,
+                        "templates": [
+                            {
+                                "path": "templates/receptor_xtal.cif",
+                                "chain_id": "A",
+                                "min_identity": 0.3,
+                                "min_coverage": 0.2,
+                                "force": False,
+                                "force_threshold_angstrom": None,
+                            }
+                        ],
                     }
                 ],
                 "ligands_path": "ligands.sdf",

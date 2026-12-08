@@ -18,6 +18,7 @@ from caddforge.core.env_cache import PackedEnvironment
 
 from ..chemistry import Microstate
 from ..msa import StagedMSA, stage_a3m
+from ..templates import PreparedTemplate
 
 
 class EngineError(RuntimeError):
@@ -39,11 +40,19 @@ class EngineCapabilities:
             false, a heteromer's pairing is whatever the engine derives itself.
         seeds_per_invocation: Seeds one process can run. ``None`` means any
             number; ``1`` means one process per seed.
+        templates: Accepts user-supplied protein structure templates.
+        template_variant: Normalized template variant the engine consumes:
+            ``aligned`` (every aligned residue, template residue names; the engine
+            aligns and featurizes it as a template) or ``identical`` (only residues
+            identical to the declared sequence; the engine treats the coordinates
+            as known coordinates of those query residues).
     """
 
     pocket_constraint: bool
     paired_msa: bool
     seeds_per_invocation: int | None
+    templates: bool = False
+    template_variant: str = "aligned"
 
 
 @dataclass(frozen=True)
@@ -104,6 +113,8 @@ class ChainInput:
         paired_msa: Validated paired A3M, if any.
         unpaired_msa_sha256: Reviewed digest of the unpaired A3M.
         paired_msa_sha256: Reviewed digest of the paired A3M.
+        templates: Normalized user templates of this entity (numbered on the
+            declared sequence, chain named after the first copy).
     """
 
     chain_ids: tuple[str, ...]
@@ -112,6 +123,7 @@ class ChainInput:
     paired_msa: Path | None = None
     unpaired_msa_sha256: str | None = None
     paired_msa_sha256: str | None = None
+    templates: tuple[PreparedTemplate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -258,6 +270,7 @@ class BaseEngine:
         self.staged_msas: list[StagedMSA] = []
         self.derived_msas: list[dict[str, Any]] = []
         self.unsupported_inputs: list[str] = []
+        self.staged_templates: list[dict[str, Any]] = []
         self._staged_by_input: dict[tuple[str, Path, str | None], StagedMSA] = {}
 
     def prepare(self, work_dir: Path, cache_root: Path) -> None:
@@ -324,6 +337,38 @@ class BaseEngine:
         """Record an input the engine cannot consume (reported, never dropped silently)."""
         if description not in self.unsupported_inputs:
             self.unsupported_inputs.append(description)
+
+    def stage_template(self, template: PreparedTemplate, root: Path) -> Path:
+        """Copy the engine's normalized template variant into its input tree.
+
+        All templates of a run share one flat directory (OpenFold3 resolves them
+        by file stem there; Boltz names them by stem). Stems are unique because
+        they carry the template/chain content key.
+
+        Args:
+            template: Prepared template.
+            root: Directory for the staged files.
+
+        Returns:
+            Path: Staged, verified copy.
+
+        Raises:
+            EngineError: If the normalized file changed since it was written.
+        """
+        variant = self.capabilities().template_variant
+        source = template.files[variant]
+        destination = root / source.name
+        expected = template.file_sha256[variant]
+        if not destination.is_file():
+            root.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+        digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+        if digest != expected:
+            raise EngineError(f"Normalized template {source} changed after preparation (sha256 {digest})")
+        record = {"variant": variant, "staged": destination.name, **template.record()}
+        if record not in self.staged_templates:
+            self.staged_templates.append(record)
+        return destination
 
     def write_derived_msa(self, root: Path, name: str, data: bytes, record: dict[str, Any]) -> Path:
         """Write an engine-format alignment derived from staged alignments.

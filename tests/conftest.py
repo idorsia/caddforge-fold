@@ -220,6 +220,75 @@ def write_a3m(path: Path, sequence: str = SEQUENCE) -> Path:
     return path
 
 
+def write_template(
+    path: Path,
+    sequence: str = SEQUENCE,
+    *,
+    first: int = 1,
+    missing: tuple[int, ...] = (),
+    mutations: dict[int, str] | None = None,
+    offset: int = 100,
+    other_chain: str | None = None,
+    hetero: bool = True,
+) -> Path:
+    """Template structure of ``sequence[first-1:]`` (author numbering shifted by ``offset``).
+
+    Args:
+        path: Output ``.pdb`` or ``.cif``.
+        sequence: Declared sequence the template is derived from.
+        first: First one-based declared position present (N-terminal truncation).
+        missing: Declared positions left unresolved.
+        mutations: Declared position to substituted one-letter code.
+        offset: Added to author residue numbers (templates rarely share numbering).
+        other_chain: Sequence of a second protein chain ``B``.
+        hetero: Add a water and a ligand residue that normalization must drop.
+    """
+    import gemmi
+    from fake_structures import THREE
+
+    mutations = mutations or {}
+    structure = gemmi.Structure()
+    structure.name = "TPL1"
+    model = gemmi.Model(1)
+
+    def chain_of(name: str, letters: str, positions: list[int], y: float) -> gemmi.Chain:
+        chain = gemmi.Chain(name)
+        for position in positions:
+            residue = gemmi.Residue()
+            residue.name = THREE[mutations.get(position, letters[position - 1]) if name == "A" else letters[position - 1]]
+            residue.seqid = gemmi.SeqId(position + offset, " ")
+            residue.entity_type = gemmi.EntityType.Polymer
+            for index, (atom_name, element) in enumerate((("N", "N"), ("CA", "C"), ("C", "C"), ("O", "O"), ("H", "H"))):
+                atom = gemmi.Atom()
+                atom.name, atom.element = atom_name, gemmi.Element(element)
+                atom.pos = gemmi.Position(3.8 * position + 0.9 * index, y, 0.0)
+                residue.add_atom(atom)
+            chain.add_residue(residue)
+        return chain
+
+    positions = [p for p in range(first, len(sequence) + 1) if p not in missing]
+    chain = chain_of("A", sequence, positions, 0.0)
+    if hetero:
+        for name, element in (("HOH", "O"), ("SO4", "S")):
+            residue = gemmi.Residue()
+            residue.name, residue.seqid = name, gemmi.SeqId(900 + len(chain), " ")
+            residue.het_flag = "H"
+            atom = gemmi.Atom()
+            atom.name, atom.element, atom.pos = element, gemmi.Element(element), gemmi.Position(0, 5, 5)
+            residue.add_atom(atom)
+            chain.add_residue(residue)
+    model.add_chain(chain)
+    if other_chain:
+        model.add_chain(chain_of("B", other_chain, list(range(1, len(other_chain) + 1)), 30.0))
+    structure.add_model(model)
+    structure.setup_entities()
+    if path.suffix == ".pdb":
+        structure.write_pdb(str(path))
+    else:
+        structure.make_mmcif_document().write_file(str(path))
+    return path
+
+
 @pytest.fixture
 def predict_inputs(tmp_path):
     """Everything a local fold/predict run needs, with the fake engines."""

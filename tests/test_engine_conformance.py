@@ -48,6 +48,32 @@ def test_settings_contract(engine_id, engine_entry):
 
 
 @pytest.mark.parametrize("engine_id", ENGINE_IDS)
+def test_template_inputs_contract(engine_id, engine_entry, predict_inputs, tmp_path):
+    from dataclasses import replace
+
+    from conftest import write_template
+
+    from cadd_fold.templates import TEMPLATE_VARIANTS, TemplateSpec, prepare_templates
+
+    spec = TemplateSpec(path=write_template(tmp_path / "xtal.cif", missing=(7,), mutations={3: "W"}))
+    templates = tuple(prepare_templates([spec], SEQUENCE, "A", tmp_path / "prepared", variants=TEMPLATE_VARIANTS))
+    requests = [replace(request, chains=tuple(replace(chain, templates=templates) for chain in request.chains))
+                for request in _monomer_requests(predict_inputs)]
+    engine = _adapter(engine_id, engine_entry)
+    engine.prepare(tmp_path / "work", tmp_path / "cache")
+    kit.check_inputs(engine, requests, tmp_path / "inputs")
+    provenance = kit.check_provenance(engine)
+    assert provenance["templates"] and provenance["capabilities"]["templates"]
+
+    # Dropping a template without staging it violates the contract.
+    silent = _adapter(engine_id, engine_entry)
+    silent.prepare(tmp_path / "work2", tmp_path / "cache")
+    silent.stage_template = lambda template, root: template.files["aligned"]  # unstaged source file
+    with pytest.raises(kit.ConformanceError, match="template"):
+        kit.check_inputs(silent, requests, tmp_path / "inputs2")
+
+
+@pytest.mark.parametrize("engine_id", ENGINE_IDS)
 @pytest.mark.parametrize("seeds", [(3,), (3, 4, 5)])
 def test_inputs_and_invocations_contract(engine_id, seeds, engine_entry, predict_inputs, tmp_path):
     engine = _adapter(engine_id, engine_entry, seeds)
