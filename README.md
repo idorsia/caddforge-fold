@@ -17,7 +17,9 @@ Status: development pilot. Tools:
   `msa_manifest_path`, and every engine reuses the same alignments.
 - `fold/cofoldia`: campaign workflow (MSA → prediction with every engine →
   cluster #1 → GNINA → cluster #2 → `md/minimize` → cluster #3) as a
-  local registry coordinator over registered child jobs. All engines run by
+  local registry coordinator over registered child jobs. `preset` (`standard`,
+  `fast`, `prediction_only`, `custom`) bundles the optional phase switches; an
+  explicit `enabled` always wins. All engines run by
   default (`engines.<engine>.enabled: false` opts out), each as
   `prediction.gpus_per_engine` parallel GPU jobs (default 1). Docked poses are
   mapped onto the authoritative chemistry and QC'd like cofolded poses.

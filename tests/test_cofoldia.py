@@ -124,7 +124,9 @@ def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
     from cadd_fold.cofoldia.config import ClusterSettings
 
     cluster3 = payload["clustering_post_minimization"]
-    assert cluster3["enabled"] is True and set(cluster3["settings"]) == set(ClusterSettings.model_fields)
+    # The optional phases are preset-governed in the example; `standard` turns them on.
+    assert cluster3["enabled"] is None and set(cluster3["settings"]) == set(ClusterSettings.model_fields)
+    assert CofoldiaConfig.model_validate(payload).clustering_post_minimization.enabled is True
     assert [rule["column"] for rule in cluster3["settings"]["representative"]["prefer"]] == [
         "minimization_status", "source", "qc_class"]
     # Generated from GninaConfig: everything except BaseConfig and the bound inputs/box.
@@ -620,9 +622,10 @@ def test_minimization_outcome_requires_persistent_outputs_and_explicit_rejection
 
 
 def test_minimize_uses_an_exact_record_and_checks_histidine_numbering(cofoldia_config, tmp_path):
+    from caddforge.core.molecule_files import iter_sdf_records
+
     from cadd_fold.cofoldia import CofoldiaWorkflow
     from cadd_fold.structures import StructureParseError, validate_histidine_numbering
-    from caddforge.core.molecule_files import iter_sdf_records
 
     config = cofoldia_config()
     workflow = CofoldiaWorkflow(config)
@@ -644,8 +647,9 @@ def test_minimize_uses_an_exact_record_and_checks_histidine_numbering(cofoldia_c
 
 
 def test_chunk_slots_are_reused_only_after_a_graph_finishes(cofoldia_config, monkeypatch, tmp_path):
-    from cadd_fold.cofoldia import CofoldiaWorkflow
     from caddforge.core.job import Job
+
+    from cadd_fold.cofoldia import CofoldiaWorkflow
 
     workflow = CofoldiaWorkflow(cofoldia_config())
     parents = {}
@@ -762,3 +766,101 @@ def test_per_hypothesis_parameterization_remains_available(cofoldia_config, tmp_
     assert not (tmp_path / "ligand_parameter_calls.jsonl").exists()
     calls = [json.loads(line) for line in (tmp_path / "minimize_calls.jsonl").read_text().splitlines()]
     assert calls and all(call["ligand_parameters_path"] is None for call in calls)
+
+
+def _switches(config) -> dict[str, bool]:
+    return {
+        "clustering_pre_docking": config.clustering_pre_docking.enabled,
+        "docking": config.docking.enabled,
+        "clustering_post_docking": config.clustering_post_docking.enabled,
+        "minimization": config.minimization.enabled,
+        "clustering_post_minimization": config.clustering_post_minimization.enabled,
+    }
+
+
+def _unset_phases(cofoldia_config) -> dict:
+    """Every optional phase with a preset-governed switch, keeping required settings."""
+    from cadd_fold.cofoldia.presets import PHASE_FIELDS
+
+    defaults = cofoldia_config()
+    unset = {field: {"enabled": None} for field in PHASE_FIELDS}
+    unset["docking"] = {"enabled": None, "run_posebusters": False,
+                        "gnina": defaults.docking.gnina.model_dump(mode="json")}
+    unset["minimization"] = {"enabled": None,
+                             "settings": defaults.minimization.settings.model_dump(mode="json")}
+    return unset
+
+
+def test_presets_resolve_the_optional_phases(cofoldia_config):
+    """Every preset decides the phase switches an author left unset."""
+    from cadd_fold.cofoldia.presets import PHASE_FIELDS, PRESET_NAMES
+
+    unset = _unset_phases(cofoldia_config)
+    expected = {
+        "standard": dict.fromkeys(PHASE_FIELDS, True),
+        "fast": {**dict.fromkeys(PHASE_FIELDS, False), "clustering_pre_docking": True, "minimization": True},
+        "prediction_only": dict.fromkeys(PHASE_FIELDS, False),
+        "custom": dict.fromkeys(PHASE_FIELDS, True),  # model defaults
+    }
+    assert set(expected) == set(PRESET_NAMES)
+    for name, switches in expected.items():
+        assert _switches(cofoldia_config(preset=name, **unset)) == switches, name
+    assert cofoldia_config(**unset).preset == "standard"  # the default
+    with pytest.raises(ValueError, match="preset"):
+        cofoldia_config(preset="turbo", **unset)
+
+
+def test_preset_never_overrides_an_explicit_switch(cofoldia_config):
+    """An author's enabled wins, and the resolved values are what gets persisted."""
+    from cadd_fold.cofoldia import CofoldiaConfig, presets
+
+    unset = _unset_phases(cofoldia_config)
+    config = cofoldia_config(preset="prediction_only", **{**unset, "docking": {**unset["docking"], "enabled": True}})
+    assert config.docking.enabled is True  # explicit beats the preset
+    assert config.minimization.enabled is False  # unset follows the preset
+    # The persisted configuration is fully resolved, so a later change to a preset
+    # definition cannot alter a resumed campaign.
+    persisted = config.model_dump(mode="json")
+    assert persisted["docking"]["enabled"] is True and persisted["minimization"]["enabled"] is False
+    original = dict(presets.PRESETS["prediction_only"])
+    presets.PRESETS["prediction_only"] = dict.fromkeys(presets.PHASE_FIELDS, True)
+    try:
+        assert _switches(CofoldiaConfig.model_validate(persisted)) == _switches(config)
+    finally:
+        presets.PRESETS["prediction_only"] = original
+
+
+def test_show_config_exposes_the_preset_and_unset_switches(monkeypatch):
+    """show-config stays complete and schema-valid, with preset-governed switches."""
+    from caddforge import plugins
+    from caddforge.cli.main import app
+    from typer.testing import CliRunner
+
+    from cadd_fold.cofoldia import CofoldiaConfig
+    from cadd_fold.cofoldia.presets import PHASE_FIELDS
+
+    monkeypatch.setattr(plugins, "_iter_tool_entry_points", list)
+    monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "cadd_fold.tool:CofoldiaTool")
+    shown = CliRunner().invoke(app, ["show-config", "fold", "cofoldia"])
+    assert shown.exit_code == 0, shown.output
+    payload = yaml.safe_load(shown.output)
+    assert payload["preset"] == "standard"
+    assert all(payload[field]["enabled"] is None for field in PHASE_FIELDS)
+    assert _switches(CofoldiaConfig.model_validate(payload)) == dict.fromkeys(PHASE_FIELDS, True)
+    assert _switches(CofoldiaConfig.model_validate({**payload, "preset": "fast"}))["docking"] is False
+
+
+def test_fast_preset_runs_prediction_clustering_and_minimization(cofoldia_config):
+    """fast skips docking: the hypotheses are the minimized cluster-#1 representatives."""
+    config = cofoldia_config(preset="fast", **_unset_phases(cofoldia_config))
+    job, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, (result.metrics, result.extra)
+    assert result.metrics["hypotheses_docked"] == 0
+    assert result.metrics["hypotheses_minimized"] > 0
+    rows = _rows(result.paths["hypotheses"])
+    assert rows and all(row["source"] == "cofold" and row["cluster_pre_docking_id"].startswith("c1_")
+                        for row in rows)
+    assert all(not row["cluster_post_docking_id"] for row in rows)
+    state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
+    assert not any(name.startswith(("gnina-", "cluster2-")) for name in state["phases"])
+    assert any(name.startswith("minimize-") for name in state["phases"])

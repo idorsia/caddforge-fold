@@ -37,6 +37,8 @@ from ..colabfold.config import DatabaseSelection, SearchDatabases, SearchSetting
 from ..engines.registry import ENGINES, engine_ids, example_settings
 from ..predict.config import ProteinChain, QCOptions, parse_pocket_residue
 from ..runtime import node_local_path
+from .presets import PHASE_FIELDS, PRESET_NAMES
+from .presets import apply as apply_preset
 
 _GPU_OPTION = re.compile(r"^(--gres(=|\s+)\S*gpu|--gpus(-per-\w+)?(=|\s+)|-G(\s*|=)\d)")
 #: BaseConfig fields a phase may override (sbatch_options never inherit).
@@ -393,12 +395,37 @@ class MinimizationPhase(BaseModel):
     )
 
 
+def _preset_decided_phases(example: dict[str, Any]) -> dict[str, Any]:
+    """Show every optional phase's ``enabled`` as null, so ``preset`` governs it.
+
+    ``show-config`` exposes every field, which would otherwise pin each switch and
+    make the preset a no-op for an edited example.
+    """
+    for field in PHASE_FIELDS:
+        phase = example.get(field)
+        if isinstance(phase, dict) and "enabled" in phase:
+            phase["enabled"] = None
+    return example
+
+
 class CofoldiaConfig(BaseConfig):
     """Cofold one receptor with a ligand library, cluster, dock with GNINA and cluster again."""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
     protein_chains: list[ProteinChain] = Field(min_length=1)
+    preset: Literal[PRESET_NAMES] = Field(  # type: ignore[valid-type]
+        default="standard",
+        description=(
+            "Named bundle of defaults for the optional phases, resolved before validation: a phase "
+            "whose enabled is unset or null takes the preset's value, and an explicit enabled always "
+            "wins. The persisted configuration holds the resolved values, so a resumed campaign is "
+            "unaffected by a later change to a preset. standard: every phase. fast: cofold, cluster "
+            "and minimize, no docking. prediction_only: cofolded poses only. custom: decides nothing "
+            "(unset phases keep their model default). A preset never selects engines or supplies "
+            "paths, sampling, protein states or compute profiles."
+        ),
+    )
     ligands_path: Path = Field(description="Prepared ligand SDF; each record is one authoritative microstate.")
     ligand_id_property: str | None = Field(default=None, description="SD property holding the ligand id.")
     pocket_residues: list[str] = Field(
@@ -426,6 +453,22 @@ class CofoldiaConfig(BaseConfig):
         default_factory=PostMinimizationClusteringPhase
     )
     orchestration: OrchestrationSettings = Field(default_factory=OrchestrationSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_preset(cls, value: Any) -> Any:
+        """Fill in the preset's defaults where the author wrote nothing.
+
+        Runs before field validation so the validated model, ``show-config`` and the
+        persisted configuration all contain resolved values; an author's value is
+        never replaced.
+        """
+        if not isinstance(value, dict):
+            return value
+        name = value.get("preset", "standard")
+        if not isinstance(name, str) or name not in PRESET_NAMES:
+            return value  # reported by the field validator
+        return apply_preset(name, value)
 
     @field_validator("ligands_path")
     @classmethod
@@ -563,4 +606,4 @@ class CofoldiaConfig(BaseConfig):
                 ).model_dump(mode="json"),
             }
         )
-        return example
+        return _preset_decided_phases(example)
