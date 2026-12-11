@@ -103,4 +103,3 @@ def _executed_microstates(microstates_csv: str | None, allow_partial_ensemble: b
             )
             executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
     return executed
-
