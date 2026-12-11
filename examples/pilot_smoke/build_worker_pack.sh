@@ -28,7 +28,9 @@ rm -f "$wheels"/*.whl
 micromamba run -n caddforge python -m pip wheel --no-deps -w "$wheels" \
   "$root/caddforge-core" "$root/caddforge-md" "$root/caddforge-fold"
 
-micromamba create -y -p "$prefix" -c conda-forge --override-channels python=3.10 pip \
+# Python 3.10 PyTorch can require setuptools<82. Resolve it in Conda so pip
+# does not replace Conda-managed files that conda-pack needs to verify.
+micromamba create -y -p "$prefix" -c conda-forge --override-channels python=3.10 pip "setuptools<82" \
   "ambertools=24.8" "parmed=4.3.1"
 micromamba run -p "$prefix" python -m pip install \
   "$wheels"/caddforge_core-*.whl "$wheels"/caddforge_md-*.whl "$wheels"/caddforge_fold-*.whl \
