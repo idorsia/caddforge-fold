@@ -1,0 +1,2 @@
+# colabfold_search only: the AlphaFold/JAX extras are deliberately not installed.
+colabfold==1.6.3
