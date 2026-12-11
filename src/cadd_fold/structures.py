@@ -29,6 +29,7 @@ class PredictedComplex:
     protein_sequences: dict[str, str]
     ligand_elements: list[int]
     ligand_coordinates: np.ndarray
+    ligand_atom_names: list[str]
 
 
 def read_complex(path: Path, *, protein_chains: list[str], ligand_chain: str) -> PredictedComplex:
@@ -63,14 +64,16 @@ def read_complex(path: Path, *, protein_chains: list[str], ligand_chain: str) ->
         residues = [residue.name for residue in model[name]]
         sequences[name] = gemmi.one_letter_code(residues).upper()
     elements: list[int] = []
+    atom_names: list[str] = []
     coordinates: list[tuple[float, float, float]] = []
     for residue in model[ligand_chain]:
         for atom in residue:
             elements.append(atom.element.atomic_number)
+            atom_names.append(atom.name)
             coordinates.append((atom.pos.x, atom.pos.y, atom.pos.z))
     if not elements:
         raise StructureParseError(f"Ligand chain {ligand_chain} in {path} has no atoms")
-    return PredictedComplex(sequences, elements, np.asarray(coordinates, dtype=float))
+    return PredictedComplex(sequences, elements, np.asarray(coordinates, dtype=float), atom_names)
 
 
 def write_receptor_pdb(source: Path, destination: Path, *, ligand_chain: str) -> None:

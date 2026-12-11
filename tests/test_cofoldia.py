@@ -367,7 +367,10 @@ def test_phase_arrays_use_the_phase_compute_profile(cofoldia_config, monkeypatch
         pass
 
     def fake_submit(parent, tasks, finalizer, **kwargs):
-        captured.update(finalizer=finalizer.config, tasks=[task.config for task in tasks], bulk=kwargs["bulk_options"])
+        captured.update(
+            finalizer=finalizer.config, tasks=[task.config for task in tasks],
+            bulk=kwargs["bulk_options"], worker=kwargs["bulk_config"],
+        )
         raise Stop
 
     monkeypatch.setattr(module, "submit_task_graph", fake_submit)
@@ -380,9 +383,11 @@ def test_phase_arrays_use_the_phase_compute_profile(cofoldia_config, monkeypatch
     job = workflow.prepare_job()
     with pytest.raises(Stop):
         module.CofoldiaWorkflow.run.__wrapped__(workflow, job, context=None)
-    # Core submits a phase's array with the finalizer's scheduler profile.
-    assert captured["finalizer"].sbatch_options == ["--gres=gpu:1"]
-    assert captured["finalizer"].slurm_partition == "gpu" and captured["finalizer"].slurm_cpus_per_task == 8
+    assert captured["finalizer"].sbatch_options == []
+    assert captured["finalizer"].slurm_partition == "cpu" and captured["finalizer"].slurm_cpus_per_task == 1
+    assert captured["worker"].slurm_partition == "gpu"
+    assert captured["worker"].slurm_cpus_per_task == 8
+    assert captured["worker"].sbatch_options == ["--gres=gpu:1"]
     assert all(task.sbatch_options == ["--gres=gpu:1"] for task in captured["tasks"])
     assert captured["bulk"]["max_concurrent"] == 4 and len(captured["tasks"]) == 3
 
@@ -415,6 +420,7 @@ def test_engine_compute_overrides_and_defaults(cofoldia_config, monkeypatch):
         backend="slurm", slurm_partition="cpu",
         prediction={"chunk_size": 2, "qc": {"run_posebusters": False, "workers": 1},
                     "compute": {"slurm_partition": "gpu", "slurm_time": "01:00:00", "sbatch_options": ["--gres=gpu:1"]},
+                    "collector_compute": {"slurm_partition": "short", "slurm_cpus_per_task": 2},
                     "engine_compute": {"openfold3": {"slurm_cpus_per_task": 16,
                                                      "sbatch_options": ["--gres=gpu:1", "--mem=64G"]}}},
     )
@@ -426,8 +432,9 @@ def test_engine_compute_overrides_and_defaults(cofoldia_config, monkeypatch):
     assert captured["parent"].metadata["cofoldia_phase"] == "predict-openfold3"
     assert Path(captured["parent"].run_directory).name == "predict-openfold3"
     finalizer = captured["finalizer"]
-    assert (finalizer.slurm_partition, finalizer.slurm_time, finalizer.slurm_cpus_per_task) == ("gpu", "01:00:00", 16)
-    assert finalizer.sbatch_options == ["--gres=gpu:1", "--mem=64G"]
+    assert (finalizer.slurm_partition, finalizer.slurm_time, finalizer.slurm_cpus_per_task) == ("short", "01:00:00", 2)
+    assert finalizer.sbatch_options == []
+    assert all(task.sbatch_options == ["--gres=gpu:1", "--mem=64G"] for task in captured["tasks"])
     assert all(len(task.engines) == 1 and task.engines[0].engine == "openfold3" for task in captured["tasks"])
 
 
@@ -552,6 +559,7 @@ def test_one_engine_failing_marks_only_its_microstate(cofoldia_config, ensemble_
     assert list(failed) == ["phenol"] and failed["phenol"].startswith("prediction (boltz)")
     statuses = {row["microstate_id"]: row["status"] for row in _rows(result.paths["microstates"])}
     assert statuses["alanine_like"] == statuses["acetamide_ammonium"] == "completed"
+    assert all(row["microstate_id"] != "phenol" for row in _rows(result.paths["hypotheses"]))
 
 
 def test_cluster2_prefers_cofolded_member_of_mixed_cluster(cofoldia_config):
@@ -864,3 +872,101 @@ def test_fast_preset_runs_prediction_clustering_and_minimization(cofoldia_config
     state = json.loads((job.run_directory / "cofoldia_state.json").read_text())
     assert not any(name.startswith(("gnina-", "cluster2-")) for name in state["phases"])
     assert any(name.startswith("minimize-") for name in state["phases"])
+
+
+def test_resume_recovers_transient_prediction_preparation(cofoldia_config, monkeypatch):
+    import time
+
+    from caddforge.core.lifecycle import persist_result
+    from caddforge.core.job_registry import get_job
+    from caddforge.core.job_resume import plan_job_resume, resume_recorded_job
+
+    from cadd_fold.predict import PredictWorkflow
+
+    config = cofoldia_config(
+        preset="prediction_only", docking={"enabled": False}, minimization={"enabled": False},
+    )
+    with monkeypatch.context() as patch:
+        def unavailable(self):
+            raise OSError("temporary filesystem outage")
+        patch.setattr(PredictWorkflow, "prepare_job", unavailable)
+        job, result = _run(config)
+    assert result.status == JobStatus.FAILED
+    persist_result(job, result, registry_path=config.registry_path)
+    runs_root = Path(job.run_directory).parent
+    reviewed = plan_job_resume(job, registry_path=config.registry_path, runs_root=runs_root)
+    assert reviewed.eligible, reviewed.blockers
+    assert any(task.action == "retry incomplete child preparation" for task in reviewed.tasks)
+    resume_recorded_job(
+        job, registry_path=config.registry_path, runs_root=runs_root,
+        idempotency_key="retry-transient-preparation", expected_fingerprint=reviewed.fingerprint,
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        current = get_job(job.id, registry_path=config.registry_path)
+        if current and current.status in {JobStatus.COMPLETED, JobStatus.FAILED}:
+            break
+        time.sleep(0.1)
+    assert current.status == JobStatus.COMPLETED
+    state = json.loads((Path(job.run_directory) / "cofoldia_state.json").read_text())
+    prediction = state["phases"]["predict-openfold3"]
+    assert not prediction["preparation_failures"]
+    assert prediction["preparation_history"][0]["error"].endswith("temporary filesystem outage")
+    assert len(prediction["children"]) == 1
+
+
+def test_docking_scene_errors_are_execution_failures(predict_inputs, tmp_path, monkeypatch):
+    from caddforge.core.job import Job
+
+    from cadd_fold.cofoldia import collectors
+
+    manifest = tmp_path / "gnina.csv"
+    manifest.write_text("pose_rank,pose_file,receptor_file,source_record_index,scene_error\n1,,,1,scene failed\n")
+    child = Job(
+        id="gnina", tool_name="gnina", run_directory=tmp_path / "child",
+        metadata={"cofoldia": {"chunk_ligands_path": str(predict_inputs["ligands"]), "microstate_id": "phenol"}},
+    )
+    parent = Job(id="docking", tool_name="cofoldia", run_directory=tmp_path / "collector")
+    monkeypatch.setattr(collectors, "_child_records", lambda _: [
+        {"status": JobStatus.COMPLETED.value, "paths": {"pose_manifest_csv": str(manifest)}},
+    ])
+    result = collectors.collect_docking(parent, None, [child])
+    assert result.status == JobStatus.FAILED
+    assert result.metrics["representatives_failed"] == 1
+    rows = _rows(result.paths["docking_pose_manifest"])
+    assert rows[0]["qc_class"] == "not_assessed"
+    assert "scene failed" in rows[0]["execution_error"]
+
+
+def test_hypothesis_ports_keep_legacy_paths_and_expose_complexes(tmp_path):
+    from caddforge.core.artifacts import ArtifactKind
+    from caddforge.core.job import Job
+    from caddforge.core.result import Result
+    from caddforge.pipeline.executor import PipelineExecutor, _artifact_value_for_config
+    from caddforge.pipeline.spec import PipelineSpec
+    from pydantic import BaseModel
+
+    from cadd_fold.tool import CofoldiaTool
+
+    class ConsumerConfig(BaseModel):
+        structures: list[Path]
+
+    manifest = tmp_path / "hypotheses.csv"
+    manifest.write_text("receptor_file,complex_file,minimized_complex_file\nreceptor.pdb,complex.cif,minimized.pdb\n")
+    result = Result("fold-job", "cofoldia", JobStatus.COMPLETED,
+                    paths={"hypotheses": manifest, "microstates": manifest, "result_record": manifest})
+    spec = PipelineSpec.model_validate({"name": "cofold", "stages": [{"id": "fold", "tool": "fold/cofoldia"}]})
+    executor = PipelineExecutor(spec, pipeline_job=Job(id="pipeline", tool_name="pipeline", run_directory=tmp_path))
+    artifacts = executor._artifacts_from_result(spec.stages[0], result, CofoldiaTool)
+    for name, kind, path in (
+        ("complexes", ArtifactKind.PROTEIN_STRUCTURE, "receptor.pdb"),
+        ("proteins", ArtifactKind.PROTEIN_STRUCTURE, "receptor.pdb"),
+        ("complex_structures", ArtifactKind.COMPLEX_STRUCTURE, "complex.cif"),
+        ("minimized_complexes", ArtifactKind.PROTEIN_STRUCTURE, "minimized.pdb"),
+        ("minimized_complex_structures", ArtifactKind.COMPLEX_STRUCTURE, "minimized.pdb"),
+    ):
+        artifact = artifacts[name]
+        assert artifact.kind == kind
+        assert _artifact_value_for_config(artifact, config_cls=ConsumerConfig, config_field="structures") == [
+            tmp_path / path,
+        ]

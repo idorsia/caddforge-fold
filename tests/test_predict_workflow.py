@@ -244,10 +244,10 @@ def test_one_failing_pose_keeps_the_manifest(monkeypatch, predict_config):
 
     original = module.map_prediction
 
-    def flaky(microstate, elements, coordinates):
+    def flaky(microstate, elements, coordinates, **evidence):
         if microstate.microstate_id == "phenol":
             raise RuntimeError("boom")
-        return original(microstate, elements, coordinates)
+        return original(microstate, elements, coordinates, **evidence)
 
     monkeypatch.setattr(module, "map_prediction", flaky)
     _, result = _run(predict_config())

@@ -10,10 +10,12 @@ reference has been published and verified against ``manifest_checksums.json``.
 from __future__ import annotations
 
 import csv
+import io
 from pathlib import Path
 from typing import Any
 
 from caddforge.core.filesystem import atomic_write_json
+from caddforge.core.molecule_files import iter_sdf_records
 
 SCHEMA_NAME = "cadd_fold.pose_manifest"
 SCHEMA_VERSION = 1
@@ -87,6 +89,47 @@ def write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]]) 
         for row in rows:
             writer.writerow({column: _cell(row.get(column)) for column in columns})
     temporary.replace(path)
+
+
+def csv_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def csv_has_rows(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    with path.open(newline="", encoding="utf-8") as handle:
+        return next(csv.DictReader(handle), None) is not None
+
+
+def csv_text(columns: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
+    """Render a stable view that can be compared before replacing it."""
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows({column: _cell(row.get(column)) for column in columns} for row in rows)
+    return buffer.getvalue()
+
+
+def resolve_path(manifest: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else (manifest.parent / path).resolve()
+
+
+def sdf_record(records: list[str], path: Path, index: int | str | None) -> str:
+    """Resolve one authoritative record using a one-based index."""
+    if index in (None, "") and len(records) != 1:
+        raise ValueError(f"An explicit source_record_index is required for {path}")
+    number = int(index) if index not in (None, "") else 1
+    if not 1 <= number <= len(records):
+        raise ValueError(f"source_record_index {number} is outside 1..{len(records)} for {path}")
+    return records[number - 1]
+
+
+def read_sdf_records(path: Path) -> list[str]:
+    """Read normalized SDF records using Core's streaming parser."""
+    return list(iter_sdf_records(path))
 
 
 def is_usable(row: dict[str, Any], *, allow_partial_ensemble: bool) -> bool:

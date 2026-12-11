@@ -10,12 +10,12 @@ requires-python = ">=3.10"
 # Cofolding engines are not Python dependencies: each runs from its own
 # verified conda-pack environment (see src/cadd_fold/engines).
 # caddforge.core.env_cache (with reviewed-digest enforcement) and the CIFS-safe
-# pack-env first ship in the next core release, planned as 0.26.0 (not yet
+# pack-env first ship in the next core release, planned as 0.27.0 (not yet
 # tagged or published); workspace development uses an editable core checkout.
 # fold/cofoldia uses md/cluster-complexes, first shipping in the next caddforge-md
 # release (planned 0.16.0, not yet tagged or published), and docking/gnina.
 dependencies = [
-  "caddforge-core>=0.26.0",
+  "caddforge-core>=0.27.0",
   "caddforge-docking>=0.8.0",
   "caddforge-md>=0.16.0",
   "gemmi==0.7.5",

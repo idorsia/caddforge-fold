@@ -16,7 +16,6 @@ are all fatal QC are scientific outcomes and do not.
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import logging
@@ -26,6 +25,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
@@ -35,13 +35,11 @@ from caddforge.core.distribution import Collector
 from caddforge.core.execution import (
     default_run_directory,
     persist_config,
-    prepare_workflow_job,
 )
 from caddforge.core.execution_state import TERMINAL, read_state
 from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import get_job, record_job
-from caddforge.core.molecule_files import iter_sdf_records
 from caddforge.core.reporting import report_stage, reported_workflow
 from caddforge.core.result import Result
 from caddforge.core.runtime_context import RuntimeContext
@@ -50,6 +48,11 @@ from caddforge.core.task_graph import Task, read_task_result, submit_task_graph
 from caddforge.core.workflow import Workflow
 
 from ..chemistry import Microstate, load_microstates, safe_identifier
+from ..manifest import (
+    csv_has_rows as _has_rows, csv_rows as _rows, csv_text as _csv_text,
+    read_sdf_records, resolve_path as _resolve, sdf_record,
+)
+from ..manifest import write_csv as _write_csv
 from ..msa import assign_from_manifest
 from ..structures import validate_histidine_numbering
 from ..templates import TemplateError, align_template
@@ -60,6 +63,8 @@ from .collectors import (
     collect_docking,
 )
 from .config import CofoldiaConfig
+from .phase_preparation import prepare_children, store_specs
+from .prediction_results import prediction_outcomes, prediction_phase_name as _predict_phase_name
 
 LOGGER_NAME = "cadd_fold.cofoldia"
 logger = logging.getLogger(LOGGER_NAME)
@@ -185,8 +190,9 @@ class CofoldiaWorkflow(Workflow):
         if (root / STATE_FILE).exists():
             raise ValueError("A Cofoldia campaign already exists in run_directory; resume it or choose a fresh one")
         root.mkdir(parents=True, exist_ok=True)
-        chunks = self._write_chunks(root, microstates)
-        prediction_groups = self._write_prediction_groups(root, microstates)
+        records = read_sdf_records(self.config.ligands_path)
+        chunks = self._write_chunks(root, microstates, records)
+        prediction_groups = self._write_prediction_groups(root, microstates, records)
         state = {
             "version": STATE_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -270,7 +276,7 @@ class CofoldiaWorkflow(Workflow):
                 except Exception as error:
                     raise ValueError(f"minimization.settings is invalid: {error}") from error
 
-    def _write_chunks(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
+    def _write_chunks(self, root: Path, microstates: list[Microstate], records: list[str]) -> list[dict[str, Any]]:
         """Chunk by ligand (microstates of one ligand stay together) and retain inputs."""
         by_ligand: dict[str, list[Microstate]] = {}
         for microstate in microstates:
@@ -280,16 +286,15 @@ class CofoldiaWorkflow(Workflow):
             if groups[-1] and len(groups[-1]) + len(members) > self.config.prediction.chunk_size:
                 groups.append([])
             groups[-1].extend(members)
-        records = list(iter_sdf_records(self.config.ligands_path))
         inputs = root / "inputs"
         for members in groups:
             for member in members:
                 single = inputs / "microstates" / f"{safe_identifier(member.microstate_id)}.sdf"
                 single.parent.mkdir(parents=True, exist_ok=True)
-                single.write_text(_terminated(records[member.record_index - 1]), encoding="utf-8")
+                single.write_text(records[member.record_index - 1], encoding="utf-8")
         return self._retain_groups(inputs / "chunks", "chunk", groups, records)
 
-    def _write_prediction_groups(self, root: Path, microstates: list[Microstate]) -> list[dict[str, Any]]:
+    def _write_prediction_groups(self, root: Path, microstates: list[Microstate], records: list[str]) -> list[dict[str, Any]]:
         """Split the library into ``gpus_per_engine`` balanced, ligand-preserving groups.
 
         Groups are contiguous in library order and balanced by microstate count;
@@ -312,7 +317,6 @@ class CofoldiaWorkflow(Workflow):
                 position += 1
             remaining -= len(members)
             groups.append(members)
-        records = list(iter_sdf_records(self.config.ligands_path))
         return self._retain_groups(root / "inputs" / "prediction", "group", groups, records)
 
     def _retain_groups(
@@ -327,7 +331,7 @@ class CofoldiaWorkflow(Workflow):
         for index, members in enumerate(groups):
             path = directory / f"{prefix}_{index:04d}.sdf"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("".join(_terminated(records[m.record_index - 1]) for m in members), encoding="utf-8")
+            path.write_text("".join(records[m.record_index - 1] for m in members), encoding="utf-8")
             reloaded = [m.microstate_id for m in load_microstates(path, id_property=self.config.ligand_id_property)]
             if reloaded != [m.microstate_id for m in members]:
                 raise ValueError(f"Splitting changed microstate identifiers in {path}")
@@ -371,7 +375,10 @@ class CofoldiaWorkflow(Workflow):
             self._verify_inputs()
             msa_manifest = self._msa_phase(failures)
             prediction = self._prediction_phase(msa_manifest)
-            chunk_outcomes = self._prediction_outcomes(prediction, failures)
+            chunk_outcomes = prediction_outcomes(
+                self.root, self.state, prediction, failures,
+                allow_partial_ensemble=self.config.campaign.allow_partial_ensemble,
+            )
             cluster1 = self._cluster_phase("cluster1", self.config.clustering_pre_docking, chunk_outcomes,
                                            lambda chunk: list(chunk["usable_manifests"]), failures, prefix="c1")
             docking = self._docking_phase(chunk_outcomes, cluster1, failures)
@@ -501,117 +508,14 @@ class CofoldiaWorkflow(Workflow):
                 specs.append(ChildSpec(group["key"], "fold/predict", config,
                                        {"group": group["index"], "engine": engine.engine,
                                         "microstates": list(group["microstates"])}))
-            parents[engine.engine] = self._phase(_predict_phase_name(engine.engine), specs, collect_children,
-                                                 compute, max_concurrent=prediction.max_concurrent,
-                                                 inputs=[*alignment_inputs, *(group["ligands_path"] for group in groups)])
+            parents[engine.engine] = self._phase(
+                _predict_phase_name(engine.engine), specs, collect_children, compute,
+                max_concurrent=prediction.max_concurrent,
+                inputs=[*alignment_inputs, *(group["ligands_path"] for group in groups)],
+                cpu_prediction_collector=True,
+            )
         self._wait(list(parents.values()))
         return {engine: self._phase_record(parent) for engine, parent in parents.items()}
-
-    def _prediction_outcomes(self, records: dict[str, dict[str, Any]], failures: dict[str, str]) -> list[dict[str, Any]]:
-        """Per chunk: usable manifests of every engine and executed microstates (Case A coverage).
-
-        A microstate is executed only if every enabled engine executed it (each
-        engine's ``allow_partial_ensemble`` rule applies to its own members).
-        Prediction jobs are matched to microstates through their recorded
-        metadata. A job covering microstates of several chunks contributes a
-        filtered view of its manifest to each chunk, so downstream phases only see
-        their own microstates.
-        """
-        by_engine: dict[str, dict[str, tuple[str, dict[str, Any], str | None]]] = {}
-        for engine, record in records.items():
-            entry = self.state["phases"][_predict_phase_name(engine)]
-            results = {child["key"]: child for child in record["children"]}
-            owners: dict[str, tuple[str, dict[str, Any], str | None]] = {}
-            planned = [(item, results.get(item["key"], {}), None) for item in entry["children"]]
-            planned += [(item, {}, item["error"]) for item in entry.get("preparation_failures", [])]
-            for item, child, error in planned:
-                for microstate_id in self._job_microstates(item):
-                    owners[microstate_id] = (item["key"], child, error)
-            by_engine[engine] = owners
-        outcomes = []
-        for chunk in self.state["chunks"]:
-            members = set(chunk["microstates"])
-            usable_manifests: list[str] = []
-            for engine, owners in by_engine.items():
-                jobs: dict[str, dict[str, Any]] = {}
-                for microstate_id in chunk["microstates"]:
-                    if microstate_id not in owners:
-                        failures.setdefault(microstate_id, f"prediction ({engine}): no prediction job was planned")
-                        continue
-                    key, child, error = owners[microstate_id]
-                    jobs[key] = child
-                    executed = self._executed_microstates(child.get("paths", {}).get("microstates"))
-                    if not executed.get(microstate_id, False):
-                        reason = error or child.get("error") or "prediction job produced no result"
-                        failures.setdefault(microstate_id, f"prediction ({engine}): {reason}")
-                for key, child in jobs.items():
-                    usable = child.get("paths", {}).get("usable_pose_manifest")
-                    if not usable or not _has_rows(Path(usable)):
-                        continue
-                    view = self._chunk_view(Path(usable), members, engine, key, chunk["index"])
-                    if view is not None:
-                        usable_manifests.append(str(view))
-            outcomes.append(
-                {
-                    "index": chunk["index"],
-                    "usable_manifests": usable_manifests,
-                    "microstates": chunk["microstates"],
-                    "ligands_path": chunk["ligands_path"],
-                }
-            )
-        return outcomes
-
-    def _job_microstates(self, item: dict[str, Any]) -> list[str]:
-        """Microstates one prediction job covers (earlier campaigns record only the chunk)."""
-        metadata = item.get("metadata", {})
-        if metadata.get("microstates"):
-            return list(metadata["microstates"])
-        chunk = next((c for c in self.state["chunks"] if c["index"] == metadata.get("chunk")), None)
-        return list(chunk["microstates"]) if chunk else []
-
-    def _chunk_view(self, manifest: Path, members: set[str], engine: str, key: str, chunk: int) -> Path | None:
-        """The manifest itself, or a view restricted to one chunk's microstates.
-
-        The view lives in the coordinator's directory with absolute paths, so it
-        references the committed prediction files without copying them. Its
-        content changes whenever the source manifest changes, which supersedes
-        downstream phases planned from an earlier prediction.
-        """
-        rows = _rows(manifest)
-        selected = [row for row in rows if row.get("microstate_id") in members]
-        if not selected:
-            return None
-        if len(selected) == len(rows):
-            return manifest
-        from ..manifest import PATH_COLUMNS as MANIFEST_PATH_COLUMNS
-
-        for row in selected:
-            for column in MANIFEST_PATH_COLUMNS:
-                if row.get(column):
-                    row[column] = str(_resolve(manifest, row[column]))
-        assert self.root is not None
-        view = self.root / "views" / f"{safe_identifier(engine)}__{key}__chunk_{chunk:04d}.csv"
-        view.parent.mkdir(parents=True, exist_ok=True)
-        columns = tuple(rows[0].keys())
-        content = _csv_text(columns, selected)
-        if not view.is_file() or view.read_text(encoding="utf-8") != content:
-            temporary = view.with_name(f".{view.name}.pending")
-            temporary.write_text(content, encoding="utf-8")
-            temporary.replace(view)
-        return view
-
-    def _executed_microstates(self, microstates_csv: str | None) -> dict[str, bool]:
-        """Execution completeness per microstate from one prediction job's microstates.csv."""
-        executed: dict[str, bool] = {}
-        if not microstates_csv or not Path(microstates_csv).is_file():
-            return executed
-        with Path(microstates_csv).open(newline="", encoding="utf-8") as handle:
-            for row in csv.DictReader(handle):
-                ok = row["execution_complete"] in {"1", "True", "true"} or (
-                    self.config.campaign.allow_partial_ensemble and int(row["produced_members"] or 0) > 0
-                )
-                executed[row["microstate_id"]] = executed.get(row["microstate_id"], True) and ok
-        return executed
 
     def _cluster_phase(
         self,
@@ -747,8 +651,9 @@ class CofoldiaWorkflow(Workflow):
             entry = self.state["phases"][parent.metadata["cofoldia_phase"]]
             microstate_of = {child["key"]: child["metadata"]["microstate_id"] for child in entry["children"]}
             for child in record["children"]:
-                if child["status"] != JobStatus.COMPLETED.value:
-                    failures.setdefault(microstate_of[child["key"]], f"docking: {child.get('error') or 'GNINA failed'}")
+                if child["status"] != JobStatus.COMPLETED.value or child.get("collection_error"):
+                    reason = child.get("collection_error") or child.get("error") or "GNINA failed"
+                    failures.setdefault(microstate_of[child["key"]], f"docking: {reason}")
             manifest = Path(parent.run_directory) / "results" / DOCKING_MANIFEST
             if manifest.is_file():
                 outputs[index] = str(manifest)
@@ -795,13 +700,12 @@ class CofoldiaWorkflow(Workflow):
         options: dict[str, Any] | None = None,
         overrides: dict[str, Any] | None = None,
         preparation_failures: list[dict[str, Any]] = (),
+        cpu_prediction_collector: bool = False,
     ) -> Job:
         """Create (or reload) one phase graph, persist it, then submit it.
 
-        The collector config carries the phase's full compute profile, because core
-        submits a phase's child array with the finalizer's scheduler profile. A phase
-        whose recorded inputs changed (for example after a resumed prediction chunk)
-        is superseded by a new generation instead of being reused.
+        A phase whose recorded inputs changed gets a new generation.
+        For prediction, the array retains the worker profile and the finalizer uses a CPU profile.
         """
         assert self.root is not None
         fingerprint = _fingerprint(inputs)
@@ -814,19 +718,29 @@ class CofoldiaWorkflow(Workflow):
             entry = None
         generation = sum(1 for item in self.state.get("superseded", []) if item["name"] == name)
         directory_name = name if generation == 0 else f"{name}-g{generation + 1}"
-        collector_config = BaseConfig.model_validate(
-            self.config.phase_runtime(compute, run_directory=self.root / "phases" / directory_name,
-                                      job_name=f"{self.config.job_name or 'cofoldia'}-{name}",
-                                      **(overrides or {}))
+        runtime = self.config.phase_runtime(
+            compute, run_directory=self.root / "phases" / directory_name,
+            job_name=f"{self.config.job_name or 'cofoldia'}-{name}", **(overrides or {}),
         )
+        if entry is None and cpu_prediction_collector and runtime["backend"] == "slurm":
+            cpu = self.config.prediction.collector_compute
+            runtime.update(
+                slurm_partition=self.config.slurm_partition,
+                slurm_account=self.config.slurm_account,
+                slurm_nodes=1, slurm_ntasks=1, slurm_cpus_per_task=1,
+                sbatch_options=list(cpu.sbatch_options),
+            )
+            runtime.update(cpu.model_dump(exclude_none=True, exclude={"backend", "sbatch_options"}))
         if entry is not None:
-            # Children and collector keep the backend recorded when the phase was planned.
-            collector_config.backend = Job.from_metadata_dict(
-                json.loads((Path(entry["run_directory"]) / "metadata.json").read_text())
-            ).backend
-        if entry is None or not entry.get("planned", True):
-            entry = self._create_phase(name, directory_name, specs, collector_config, options or {},
-                                       fingerprint, list(preparation_failures), entry)
+            # The persisted collector profile is authoritative for earlier campaigns.
+            config_path = Path(entry["run_directory"]) / "config.json"
+            collector_config = BaseConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
+        else:
+            collector_config = BaseConfig.model_validate(runtime)
+        entry = self._create_phase(
+            name, directory_name, specs, collector_config, options or {},
+            fingerprint, list(preparation_failures), entry,
+        )
         parent = Job.from_metadata_dict(json.loads((Path(entry["run_directory"]) / "metadata.json").read_text()))
         children, tasks = [], []
         for item in entry["children"]:
@@ -835,12 +749,19 @@ class CofoldiaWorkflow(Workflow):
             child = Job.from_metadata_dict(json.loads((Path(item["run_directory"]) / "metadata.json").read_text()))
             children.append(child)
             tasks.append(Task(child, config, tool.workflow_cls(config).run, input_ports=tuple(tool.plugin.input_ports)))
+        collect = partial(collect, preparation=entry["preparation_failures"])
         finalizer = Task(parent, collector_config, Collector(collect, collector_config, children),
                          dependencies=tuple(children), require_success=False)
         bulk = None
         if collector_config.backend == "slurm" and len(children) > 1:
             bulk = {"max_concurrent": max_concurrent, "task_limit": collector_config.distribution.array_task_limit}
-        submit_task_graph(parent, tasks, finalizer, bulk_options=bulk)
+        if entry.get("preparation_history"):
+            self._retain_phase_record(parent)
+        submit_task_graph(
+            parent, tasks, finalizer, bulk_options=bulk,
+            bulk_config=tasks[0].config if bulk is not None and cpu_prediction_collector else None,
+            extend_completed=bool(entry.get("preparation_history")),
+        )
         return parent
 
     def _create_phase(
@@ -884,39 +805,28 @@ class CofoldiaWorkflow(Workflow):
                      "planned": False}
             self.state["phases"][name] = entry
             atomic_write_json(self.root / STATE_FILE, self.state)
-        directory = Path(entry["run_directory"])
-        done = {item["key"] for item in entry["children"]} | {item["key"] for item in entry["preparation_failures"]}
-        for spec in specs:
-            if spec.key in done:
-                continue
-            spec.config.run_directory = directory / spec.key
-            tool = _tool(spec.tool)
-            try:
-                child = prepare_workflow_job(tool.workflow_cls(spec.config), spec.config, backend_name=spec.config.backend)
-            except Exception as error:
-                logger.exception("Preparation of %s/%s failed", name, spec.key)
-                entry["preparation_failures"].append(
-                    {"key": spec.key, "error": f"{type(error).__name__}: {error}", "metadata": spec.metadata}
-                )
-            else:
-                child.metadata["cofoldia"] = {**spec.metadata, "key": spec.key, "phase": name}
-                child.save_metadata(Path(child.run_directory) / "metadata.json")
-                record_job(child, registry_path=self.config.registry_path)
-                entry["children"].append(
-                    {
-                        "key": spec.key,
-                        "tool": spec.tool,
-                        "job_id": child.id,
-                        "run_directory": str(child.run_directory),
-                        "config": spec.config.model_dump(mode="json"),
-                        "metadata": spec.metadata,
-                    }
-                )
-            # Persisted before submission: resume reuses these identities and configs.
+        if "specs_sha256" not in entry:
+            store_specs(entry, specs)
             atomic_write_json(self.root / STATE_FILE, self.state)
-        entry["planned"] = True
-        atomic_write_json(self.root / STATE_FILE, self.state)
+        prepare_children(
+            entry, name, _tool, self.config.registry_path,
+            lambda: atomic_write_json(self.root / STATE_FILE, self.state),
+        )
         return entry
+
+    @staticmethod
+    def _retain_phase_record(parent: Job) -> None:
+        """Keep the prior phase's report alongside its canonical attempt evidence."""
+        from caddforge.core.filesystem import copy_verified
+
+        attempt = read_state(parent)
+        if attempt.get("phase") != "terminal" or not attempt.get("attempt_id"):
+            return
+        results = Path(parent.run_directory) / "results"
+        source = results / PHASE_RECORD
+        destination = results / "attempts" / attempt["attempt_id"] / PHASE_RECORD
+        if source.is_file() and not destination.exists():
+            copy_verified(source, destination)
 
     def _wait(self, parents: list[Job], *, until_one_finishes: bool = False) -> set[str]:
         settings = self.config.orchestration
@@ -1249,17 +1159,12 @@ class CofoldiaWorkflow(Workflow):
     def _single_record(self, row: dict[str, Any], key: str) -> Path:
         """The hypothesis ligand as a one-record SDF (md/minimize reads exactly one molecule)."""
         path = Path(row["pose_file"])
-        records = list(iter_sdf_records(path))
-        raw_index = row.get("source_record_index")
-        if raw_index in (None, "") and len(records) != 1:
-            raise ValueError(f"An explicit source_record_index is required for {path}")
-        index = int(raw_index) if raw_index not in (None, "") else 1
-        if not 1 <= index <= len(records):
-            raise ValueError(f"source_record_index {index} is outside 1..{len(records)} for {path}")
+        records = read_sdf_records(path)
+        value = sdf_record(records, path, row.get("source_record_index"))
         if len(records) == 1:
             return path
         assert self.root is not None
-        record = _terminated(records[index - 1]).encode("utf-8")
+        record = value.encode("utf-8")
         digest = hashlib.sha256(record).hexdigest()
         single = self.root / "inputs" / "minimization" / digest / f"{key}.sdf"
         single.parent.mkdir(parents=True, exist_ok=True)
@@ -1400,6 +1305,8 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
     """Recovery actions from the persisted phase ledger (no scientific work)."""
     from caddforge.core.job_resume import ResumeTask
 
+    from .phase_preparation import retryable_preparation
+
     state_path = Path(job.run_directory) / STATE_FILE
     if state_path.is_symlink() or state_path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("Cofoldia state exceeds the resume inspection budget")
@@ -1409,7 +1316,12 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
     for name, entry in state["phases"].items():
         parent = Job.from_metadata_dict(json.loads((Path(entry["run_directory"]) / "metadata.json").read_text()))
         result = read_task_result(parent)
-        action = "reuse completed phase" if result and result.status == JobStatus.COMPLETED else "resubmit incomplete children"
+        if any(retryable_preparation(item) for item in entry.get("preparation_failures", [])):
+            action = "retry incomplete child preparation"
+        elif result and result.status == JobStatus.COMPLETED:
+            action = "reuse completed phase"
+        else:
+            action = "resubmit incomplete children"
         tasks.append(ResumeTask(parent.id, name, action, evidence=evidence))
     return tasks
 
@@ -1443,51 +1355,6 @@ def _failed_cluster_microstates(membership: str | None) -> set[str] | None:
         for row in _rows(Path(membership))
         if row.get("exclusion_kind") in {"group_failed", "unprocessable"} and row.get("microstate_id")
     }
-
-
-def _terminated(record: str) -> str:
-    text = record.rstrip("\r\n")
-    return text + "\n" if text.endswith("$$$$") else text + "\n$$$$\n"
-
-
-def _predict_phase_name(engine: str) -> str:
-    """Phase (and directory) name of one engine's prediction graph."""
-    return f"predict-{safe_identifier(engine)}"
-
-
-def _has_rows(path: Path) -> bool:
-    return path.is_file() and bool(_rows(path))
-
-
-def _rows(path: Path) -> list[dict[str, str]]:
-    with Path(path).open(newline="", encoding="utf-8") as handle:
-        return list(csv.DictReader(handle))
-
-
-def _resolve(manifest: Path, value: str) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else (Path(manifest).parent / path).resolve()
-
-
-def _csv_text(columns: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
-    import io
-
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=list(columns), extrasaction="ignore", lineterminator="\n")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({column: "" if row.get(column) is None else row.get(column) for column in columns})
-    return buffer.getvalue()
-
-
-def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]]) -> None:
-    temporary = path.with_name(f".{path.name}.pending")
-    with temporary.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(columns), extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: "" if row.get(column) is None else row.get(column) for column in columns})
-    temporary.replace(path)
 
 
 def _minimization_outcome(child: dict[str, Any], results_dir: Path) -> dict[str, Any]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing
 import os
@@ -83,6 +84,7 @@ class _EngineRun:
     predictions: list[RawPrediction]
     expected: set[tuple[str, int, int]] = field(default_factory=set)
     invocations: list[dict[str, Any]] = field(default_factory=list)
+    atom_names: dict[str, list[str]] = field(default_factory=dict)
 
 
 class PredictWorkflow(Workflow):
@@ -443,6 +445,7 @@ class PredictWorkflow(Workflow):
                                                            for chain in request.chains):
                 engine.note_unsupported("structural templates: the engine accepts none; predicted without them")
             inputs = engine.write_inputs(requests, engine_root / "inputs")
+            atom_names = self._engine_atom_names(engine_id, environment, env, engine_work, engine_root, requests)
             native_out.mkdir(parents=True, exist_ok=True)
             invocations = engine.invocations(environment, inputs, native_out)
             for invocation in invocations:
@@ -498,7 +501,28 @@ class PredictWorkflow(Workflow):
             predictions=predictions,
             expected=expected,
             invocations=invocation_records,
+            atom_names=atom_names,
         )
+
+    @staticmethod
+    def _engine_atom_names(
+        engine: str, environment: PackedEnvironment, env: dict[str, str], work: Path,
+        output: Path, requests: list[ComplexRequest],
+    ) -> dict[str, list[str]]:
+        """Read labels with the RDKit version used for the engine's own feature generation."""
+        script = Path(__file__).resolve().parents[1] / "engines" / "atom_labels.py"
+        source = work / "ligand_smiles.json"
+        target = output / "inputs" / "ligand_atom_names.json"
+        atomic_write_json(source, {request.query_id: request.microstate.smiles for request in requests})
+        target.unlink(missing_ok=True)
+        finished = run_streaming(
+            [str(environment.python), str(script), engine, str(source), str(target)],
+            cwd=work, env=env, stdout_path=work / "atom_labels.stdout.log", stderr_path=work / "atom_labels.stderr.log",
+        )
+        if finished.returncode or not target.is_file():
+            logger.warning("%s native atom labels unavailable (exit %s)", engine, finished.returncode)
+            return {}
+        return json.loads(target.read_text(encoding="utf-8"))
 
     @staticmethod
     def _engine_environment(
@@ -541,7 +565,7 @@ class PredictWorkflow(Workflow):
         expected = {chain_id: chain.sequence for chain in self.config.protein_chains for chain_id in chain.chain_ids}
         tasks = [
             _PoseTask(run.engine.engine_id, run.version, prediction, by_query[prediction.query_id], protein_ids,
-                      expected, output, self.config.qc.run_posebusters)
+                      expected, output, self.config.qc.run_posebusters, run.atom_names.get(prediction.query_id))
             for run in runs
             for prediction in run.predictions
         ]
@@ -801,6 +825,7 @@ class _PoseTask:
     expected: dict[str, str]
     output: Path
     run_posebusters: bool
+    expected_atom_names: list[str] | None = None
 
 
 def _pose_worker_init() -> None:
@@ -843,7 +868,11 @@ def _assess_pose(task: _PoseTask) -> dict[str, Any]:
         stage = "receptor_export"
         write_receptor_pdb(complex_file, receptor_file, ligand_chain=request.ligand_chain)
         stage = "mapping"
-        mapping = map_prediction(microstate, predicted.ligand_elements, predicted.ligand_coordinates)
+        mapping = map_prediction(
+            microstate, predicted.ligand_elements, predicted.ligand_coordinates,
+            observed_names=predicted.ligand_atom_names,
+            expected_names=task.expected_atom_names,
+        )
         fatal.extend(mapping.fatal)
         atom_map, notes = mapping.atom_map, mapping.notes
         if mapping.molecule is not None:
@@ -872,7 +901,8 @@ def _assess_pose(task: _PoseTask) -> dict[str, Any]:
     atomic_write_json(directory / "confidence.json", {"engine": engine_id, "native": prediction.confidence})
     atomic_write_json(
         directory / "qc.json",
-        {"qc_class": qc.qc_class, "flags": qc.flags, "checks": qc.checks, "execution_error": execution_error},
+        {"qc_class": qc.qc_class, "flags": qc.flags, "checks": qc.checks,
+         "geometry_qc": qc.geometry_qc, "execution_error": execution_error},
         default=str,
     )
 

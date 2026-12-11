@@ -283,6 +283,10 @@ class PredictionPhase(BaseModel):
     qc: QCOptions = Field(default_factory=QCOptions)
     keep_engine_outputs: bool = Field(default=True, description="Publish native engine outputs.")
     compute: PhaseCompute = Field(default_factory=PhaseCompute)
+    collector_compute: PhaseCompute = Field(  # type: ignore[valid-type]
+        default_factory=PhaseCompute,
+        description="CPU settings for prediction collectors. The prediction worker environment is inherited.",
+    )
     engine_compute: dict[str, PhaseCompute] = Field(  # type: ignore[valid-type]
         default_factory=dict,
         description=(
@@ -294,6 +298,14 @@ class PredictionPhase(BaseModel):
         default=None, ge=1,
         description="Concurrent prediction array tasks per engine; at most gpus_per_engine run in any case.",
     )
+
+    @model_validator(mode="after")
+    def _cpu_collector(self) -> PredictionPhase:
+        if self.collector_compute.backend is not None:
+            raise ValueError("Prediction collectors use the backend of their prediction workers")
+        if any(_GPU_OPTION.match(option.strip()) for option in self.collector_compute.sbatch_options):
+            raise ValueError("prediction.collector_compute must not request GPUs")
+        return self
 
     def engine_profile(self, engine: str) -> BaseModel:
         """Effective compute of one engine's prediction jobs."""

@@ -68,7 +68,9 @@ def test_inverted_stereocentre_is_fatal(tmp_path):
     assert outcome.molecule is None
     assert outcome.fatal[0].startswith("stereochemistry_contradiction")
     same_elements, same_xyz = _heavy_coordinates("C[C@H](N)C(=O)O")
-    assert not map_prediction(microstate, same_elements, same_xyz).fatal
+    assert not map_prediction(
+        microstate, same_elements, same_xyz, native_molecule=Chem.MolFromSmiles("C[C@H](N)C(=O)O"),
+    ).fatal
 
 
 def test_wrong_graph_and_inventory_are_fatal(tmp_path):
@@ -103,3 +105,31 @@ def test_colliding_ligand_identifiers_are_rejected(tmp_path):
     path = write_ligands(tmp_path / "lib.sdf", {"cpd/1": "CCO", "cpd 1": "CCN"})
     with pytest.raises(LigandInputError, match="normalize"):
         load_microstates(path)
+
+
+def test_nonequivalent_oxygens_need_native_atom_correspondence(tmp_path):
+    path = write_ligands(tmp_path / "lib.sdf", {"acid": "CC(=O)O"})
+    (microstate,) = load_microstates(path)
+    elements, xyz = _heavy_coordinates("CC(=O)O")
+    order = [0, 1, 3, 2]
+    labels = ["C1", "C2", "O1", "O2"]
+    swapped = [elements[i] for i in order], xyz[order]
+    missing_evidence = map_prediction(microstate, *swapped)
+    assert missing_evidence.fatal == ["ambiguous_atom_correspondence"]
+    named = map_prediction(microstate, *swapped, observed_names=[labels[i] for i in order], expected_names=labels)
+    native = map_prediction(
+        microstate, *swapped, native_molecule=Chem.RenumberAtoms(Chem.MolFromSmiles("CC(=O)O"), order),
+    )
+    for outcome in (named, native):
+        assert not outcome.fatal
+        assert outcome.atom_map[2] == 3
+        np.testing.assert_allclose(Chem.RemoveHs(outcome.molecule).GetConformer().GetPositions(), xyz)
+
+
+def test_resonance_equivalent_oxygens_keep_the_existing_tie_break(tmp_path):
+    path = write_ligands(tmp_path / "lib.sdf", {"acetate": "CC(=O)[O-]"})
+    (microstate,) = load_microstates(path)
+    elements, xyz = _heavy_coordinates("CC(=O)[O-]")
+    result = map_prediction(microstate, elements, xyz)
+    assert not result.fatal
+    assert result.atom_map == dict(enumerate(range(4)))

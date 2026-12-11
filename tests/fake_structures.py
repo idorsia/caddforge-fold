@@ -12,6 +12,7 @@ engine-specific prefix (for example ``FAKE_OF3``) inject failures:
 from __future__ import annotations
 
 import os
+from collections import Counter
 from pathlib import Path
 
 import gemmi
@@ -91,6 +92,17 @@ def build_complex(
         model.add_chain(chain)
         offset += 30.0
     molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    atom_names = {}
+    atom_order = range(molecule.GetNumAtoms())
+    if prefix == "FAKE_BOLTZ":
+        ranks = list(Chem.CanonicalRankAtoms(molecule))
+        atom_order = sorted(atom_order, key=ranks.__getitem__)
+    next_number = 0 if prefix == "FAKE_RF3" else 1
+    counts: Counter[str] = Counter()
+    for index in atom_order:
+        symbol = molecule.GetAtomWithIdx(index).GetSymbol().upper()
+        atom_names[index] = f"{symbol}{counts[symbol] + next_number}"
+        counts[symbol] += 1
     AllChem.EmbedMolecule(molecule, randomSeed=seed * 100 + sample)
     molecule = Chem.RemoveHs(molecule)
     xyz = molecule.GetConformer().GetPositions()
@@ -107,7 +119,7 @@ def build_complex(
     residue.entity_type = gemmi.EntityType.NonPolymer
     for index, atom_record in enumerate(molecule.GetAtoms()):
         atom = gemmi.Atom()
-        atom.name = f"{atom_record.GetSymbol()}{index + 1}"
+        atom.name = atom_names[index]
         atom.element = gemmi.Element(atom_record.GetSymbol())
         atom.pos = gemmi.Position(*map(float, xyz[index]))
         residue.add_atom(atom)

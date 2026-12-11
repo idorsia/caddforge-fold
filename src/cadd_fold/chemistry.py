@@ -207,8 +207,48 @@ def predicted_connectivity(elements: list[int], coordinates: np.ndarray) -> list
     )
 
 
+def _native_matches(reference: Any, native: Any, coordinate_indices: list[int]) -> set[tuple[int, ...]]:
+    """Use the native chemistry as correspondence evidence, never as output chemistry."""
+    from rdkit import Chem
+
+    return {
+        tuple(coordinate_indices[index] for index in match)
+        for form in (reference, *Chem.ResonanceMolSupplier(reference))
+        for match in native.GetSubstructMatches(form, uniquify=False, maxMatches=MAX_SYMMETRY_MATCHES)
+    }
+
+
+def _chemical_symmetries(reference: Any) -> set[tuple[int, ...]]:
+    """Full-chemistry automorphisms including equivalent resonance forms."""
+    from rdkit import Chem
+
+    return {
+        tuple(match)
+        for form in (reference, *Chem.ResonanceMolSupplier(reference))
+        for match in form.GetSubstructMatches(reference, uniquify=False, useChirality=True,
+                                               maxMatches=MAX_SYMMETRY_MATCHES)
+    }
+
+
+def _pose_with_coordinates(reference: Any, coordinates: np.ndarray, match: tuple[int, ...]) -> Any:
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+
+    pose = Chem.Mol(reference)
+    pose.RemoveAllConformers()
+    conformer = Chem.Conformer(pose.GetNumAtoms())
+    for index, (x, y, z) in enumerate(coordinates[list(match)]):
+        conformer.SetAtomPosition(index, Point3D(float(x), float(y), float(z)))
+    conformer.Set3D(True)
+    pose.AddConformer(conformer, assignId=True)
+    return pose
+
+
 def map_prediction(
-    microstate: Microstate, elements: list[int], coordinates: np.ndarray
+    microstate: Microstate, elements: list[int], coordinates: np.ndarray, *,
+    native_molecule: Any | None = None,
+    observed_names: list[str] | None = None,
+    expected_names: list[str] | None = None,
 ) -> MappingOutcome:
     """Map predicted heavy-atom coordinates onto the authoritative microstate.
 
@@ -222,7 +262,6 @@ def map_prediction(
     """
     from cadd_md.ligand_chemistry import validate_ligand_stereochemistry
     from rdkit import Chem
-    from rdkit.Geometry import Point3D
 
     coordinates = np.asarray(coordinates, dtype=float)
     keep = [index for index, number in enumerate(elements) if int(number) != 1]
@@ -254,31 +293,71 @@ def map_prediction(
         return MappingOutcome(None, fatal=["connectivity_mismatch"], notes=notes)
     notes["equivalent_mappings_found"] = len(matches)
     notes["equivalent_mappings_truncated"] = len(matches) >= MAX_SYMMETRY_MATCHES
-    # Graph-equivalent mappings can differ in stereo parity (for example meso or
-    # several equivalent stereocentres). Accept the first mapping, in a
-    # deterministic order, whose coordinates agree with the authoritative stereo.
+    # Keep the first stereo-valid mapping for unique and chemically equivalent
+    # assignments. Only consult native identity when chemistry can differ.
+    symmetries = _chemical_symmetries(reference) if len(matches) > 1 else set()
+    first: tuple[int, ...] | None = None
+    first_pose = None
+    inverse: dict[int, int] = {}
+    ambiguous = False
     stereo_error: str | None = None
-    for chosen in sorted(tuple(match) for match in matches):
-        pose_heavy = Chem.Mol(reference)
-        pose_heavy.RemoveAllConformers()
-        conformer = Chem.Conformer(pose_heavy.GetNumAtoms())
-        for reference_index, predicted_index in enumerate(chosen):
-            x, y, z = predicted_xyz[predicted_index]
-            conformer.SetAtomPosition(reference_index, Point3D(float(x), float(y), float(z)))
-        conformer.Set3D(True)
-        pose_heavy.AddConformer(conformer, assignId=True)
-        atom_map = {
-            reference_index: keep[predicted_index]
-            for reference_index, predicted_index in enumerate(chosen)
-        }
+    for chosen in sorted(matches):
+        if first is not None and tuple(inverse[index] for index in chosen) in symmetries:
+            continue
+        pose = _pose_with_coordinates(reference, predicted_xyz, chosen)
         try:
-            validate_ligand_stereochemistry(pose_heavy)
+            validate_ligand_stereochemistry(pose)
         except ValueError as error:
             stereo_error = stereo_error or str(error)
             continue
-        return MappingOutcome(Chem.AddHs(pose_heavy, addCoords=True), atom_map=atom_map, notes=notes)
-    return MappingOutcome(
-        None,
-        fatal=[f"stereochemistry_contradiction: {stereo_error}"],
-        notes=notes,
-    )
+        if first is None:
+            first, first_pose = chosen, pose
+            inverse = {value: index for index, value in enumerate(chosen)}
+        else:
+            ambiguous = True
+            break
+    if first is None:
+        return MappingOutcome(None, fatal=[f"stereochemistry_contradiction: {stereo_error}"], notes=notes)
+
+    if ambiguous or notes["equivalent_mappings_truncated"]:
+        native = None
+        indices: list[int] = []
+        if native_molecule is not None:
+            try:
+                native = Chem.RemoveHs(Chem.Mol(native_molecule))
+                indices = list(range(len(keep)))  # GNINA preserves non-hydrogen order in SDF.
+            except ValueError:
+                native = None
+        elif observed_names is not None and expected_names is not None:
+            names = [observed_names[index].upper() for index in keep]
+            if len(set(names)) == len(names) and set(names) == set(expected_names):
+                native = Chem.MolFromSmiles(microstate.smiles)
+                indices = [names.index(name) for name in expected_names]
+        evidence = _native_matches(reference, native, indices) if (
+            native is not None and native.GetNumAtoms() == len(indices) == len(keep)
+        ) else set()
+        candidates = []
+        predicted_edges = {frozenset(bond) for bond in predicted_bonds}
+        for match in sorted(evidence):
+            # Validate against the original connectivity even when the skeletal
+            # enumeration hit its cap before seeing this correspondence.
+            if {frozenset((match[a], match[b])) for a, b in reference_bonds} != predicted_edges:
+                continue
+            pose = _pose_with_coordinates(reference, predicted_xyz, match)
+            try:
+                validate_ligand_stereochemistry(pose)
+            except ValueError:
+                continue
+            candidates.append((match, pose))
+        if candidates:
+            chosen, mapped = candidates[0]
+            if all(other == chosen or tuple(chosen.index(index) for index in other) in symmetries
+                   for other, _ in candidates):
+                first, first_pose = chosen, mapped
+                notes["correspondence_evidence"] = "native_sdf_graph" if native_molecule is not None else "native_atom_names"
+            else:
+                candidates = []
+        if not candidates:
+            return MappingOutcome(None, fatal=["ambiguous_atom_correspondence"], notes=notes)
+    atom_map = {index: keep[predicted] for index, predicted in enumerate(first)}
+    return MappingOutcome(Chem.AddHs(first_pose, addCoords=True), atom_map=atom_map, notes=notes)

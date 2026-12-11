@@ -33,6 +33,7 @@ class QCOutcome:
     qc_class: QCClass
     flags: list[str] = field(default_factory=list)
     checks: dict[str, Any] = field(default_factory=dict)
+    geometry_qc: Literal["assessed", "disabled", "not_assessed"] = "not_assessed"
 
 
 def classify(
@@ -55,14 +56,17 @@ def classify(
     """
     if fatal:
         return QCOutcome("fatal", flags=list(fatal))
-    if not run_posebusters or pose_path is None or receptor_path is None:
-        return QCOutcome("plausible", flags=["posebusters_not_run"], checks={"posebusters": "not_run"})
+    if not run_posebusters:
+        return QCOutcome("plausible", flags=["posebusters_not_run"], checks={"posebusters": "not_run"},
+                         geometry_qc="disabled")
+    if pose_path is None or receptor_path is None:
+        raise ValueError("PoseBusters requires a pose and its receptor")
     checks = posebusters_checks(pose_path, receptor_path)
     loading = [name for name in _LOADING_CHECKS if checks.get(name) is False]
     if loading:
-        return QCOutcome("fatal", flags=[f"posebusters_{name}" for name in sorted(loading)], checks=checks)
+        raise ValueError(f"PoseBusters could not load input structures: {', '.join(sorted(loading))}")
     failed = sorted(name for name, value in checks.items() if value is False)
-    return QCOutcome("repairable" if failed else "plausible", flags=failed, checks=checks)
+    return QCOutcome("repairable" if failed else "plausible", flags=failed, checks=checks, geometry_qc="assessed")
 
 
 def posebusters_checks(pose_path: Path, receptor_path: Path) -> dict[str, Any]:
