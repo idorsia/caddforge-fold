@@ -9,7 +9,7 @@ from typing import Any, Literal
 from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ..runtime import node_local_path
+from ..runtime import EngineEnvCacheDir
 from .catalog import (
     CATALOG,
     MMSEQS_RECIPES,
@@ -146,7 +146,7 @@ class DatabasesConfig(BaseConfig):
         default=None,
         description="ColabFold environment pack (MMseqs2); required for MMseqs2 databases.",
     )
-    environment_cache_dir: Path | None = Field(
+    engine_env_cache_dir: EngineEnvCacheDir = Field(
         default=None, description="Node-local cache for the unpacked environment pack."
     )
     databases: list[DatabaseRequest] = Field(min_length=1)
@@ -165,11 +165,6 @@ class DatabasesConfig(BaseConfig):
     @classmethod
     def _paths(cls, value: Path | None) -> Path | None:
         return None if value is None else _expand(value)
-
-    @field_validator("environment_cache_dir")
-    @classmethod
-    def _node_local(cls, value: Path | None) -> Path | None:
-        return None if value is None else node_local_path(value)
 
     @field_validator("work_dirs")
     @classmethod

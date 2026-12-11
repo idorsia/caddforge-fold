@@ -201,7 +201,7 @@ class ColabFoldSearchWorkflow(Workflow):
             return len(self._unique_sequences()) + sum(1 for q in self.queries if q.heteromer)
         reviewed = self.preflight()
         databases = reviewed.get("databases", {})
-        root = cache_root or self.config.environment_cache_dir or default_environment_cache_root(None)
+        root = cache_root or self.config.engine_env_cache_dir or default_environment_cache_root(None)
         with packed_environment(
             self.config.colabfold_env_pack_path, root, expected_sha256=reviewed["colabfold_env_pack_sha256"]
         ) as environment:
@@ -280,7 +280,7 @@ class ColabFoldSearchWorkflow(Workflow):
 
     @contextlib.contextmanager
     def _environment(self, reviewed: dict[str, Any], context: RuntimeContext):
-        cache_root = self.config.environment_cache_dir or default_environment_cache_root(
+        cache_root = self.config.engine_env_cache_dir or default_environment_cache_root(
             context.scratch_dir if context.allocated_runtime else None
         )
         report_stage("environment", summary="Acquiring verified ColabFold environment")

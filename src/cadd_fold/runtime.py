@@ -8,10 +8,12 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Annotated
 from uuid import uuid4
 
 from caddforge.core.env_cache import PackedEnvironment
 from caddforge.core.filesystem import file_sha256
+from pydantic import AfterValidator, AliasChoices, Field
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,17 @@ def node_local_path(value: Path | str) -> Path:
         Path: Normalized absolute path.
     """
     return Path(os.path.abspath(os.path.expanduser(os.path.expandvars(str(value)))))
+
+
+def _normalize_cache_path(value: Path | None) -> Path | None:
+    return None if value is None else node_local_path(value)
+
+
+EngineEnvCacheDir = Annotated[
+    Path | None,
+    AfterValidator(_normalize_cache_path),
+    Field(validation_alias=AliasChoices("engine_env_cache_dir", "environment_cache_dir")),
+]
 
 
 def pack_environment(

@@ -55,7 +55,7 @@ def cofoldia_config(predict_inputs, tmp_path, monkeypatch):
                 {"engine": "openfold3", "env_pack_path": predict_inputs["pack"],
                  "checkpoint_path": predict_inputs["checkpoint"], "seeds": [3], "diffusion_samples": 2}
             ],
-            "environment_cache_dir": root / "env-cache",
+            "engine_env_cache_dir": root / "env-cache",
             "run_directory": root / "campaign",
             "registry_path": root / "registry.sqlite",
             "msa": {"on_missing": "fail"},
@@ -87,13 +87,13 @@ def test_node_local_cache_dir_keeps_submit_host_symlinks(cofoldia_config, tmp_pa
     link = tmp_path / "scratch"
     link.symlink_to(target)
     cache = link / "user" / "envs"
-    config = cofoldia_config(environment_cache_dir=cache)
-    assert config.environment_cache_dir == cache
+    config = cofoldia_config(engine_env_cache_dir=cache)
+    assert config.engine_env_cache_dir == cache
     predict = PredictConfig.model_validate(
         {**config.model_dump(include={"protein_chains", "ligands_path"}),
-         "engines": [engine.model_dump() for engine in config.engines.enabled()], "environment_cache_dir": cache}
+         "engines": [engine.model_dump() for engine in config.engines.enabled()], "engine_env_cache_dir": cache}
     )
-    assert predict.environment_cache_dir == cache
+    assert predict.engine_env_cache_dir == cache
 
 
 def test_show_config_exposes_every_field_without_site_paths(monkeypatch):
@@ -307,7 +307,7 @@ def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkey
     warm = ColabFoldSearchConfig.model_validate({
         "queries": [{"name": "warm", "chains": [{"chain_ids": ["A"], "sequence": SEQUENCE}]}],
         "databases_dir": databases, "colabfold_env_pack_path": pack, "msa_cache_dir": tmp_path / "msa-cache",
-        "environment_cache_dir": tmp_path / "env-cache", "run_directory": tmp_path / "warm",
+        "engine_env_cache_dir": tmp_path / "env-cache", "run_directory": tmp_path / "warm",
         "registry_path": tmp_path / "registry.sqlite",
     })
     workflow = ColabFoldSearchWorkflow(warm)
@@ -973,3 +973,39 @@ def test_hypothesis_ports_keep_legacy_paths_and_expose_complexes(tmp_path):
         assert _artifact_value_for_config(artifact, config_cls=ConsumerConfig, config_field="structures") == [
             tmp_path / path,
         ]
+
+
+def test_legacy_completed_phase_with_unprepared_children_stays_terminal(cofoldia_config):
+    from caddforge.core.filesystem import atomic_write_json
+    from caddforge.core.job import Job
+    from caddforge.core.lifecycle import persist_result
+    from caddforge.core.result import Result
+
+    from cadd_fold.cofoldia import CofoldiaWorkflow, resume_inspect
+    from cadd_fold.cofoldia.collectors import collect_children
+
+    config = cofoldia_config()
+    workflow = CofoldiaWorkflow(config)
+    job = workflow.prepare_job()
+    workflow.root = Path(job.run_directory)
+    state_path = workflow.root / "cofoldia_state.json"
+    workflow.state = json.loads(state_path.read_text())
+    name = "predict-openfold3"
+    directory = workflow.root / "phases" / name
+    directory.mkdir(parents=True)
+    phase = Job(id="legacy-phase", tool_name=job.tool_name, backend="local", run_directory=directory)
+    persist_result(phase, Result(phase.id, phase.tool_name, JobStatus.COMPLETED),
+                   registry_path=config.registry_path)
+    workflow.state["phases"][name] = {
+        "run_directory": str(directory),
+        "preparation_failures": [{"key": "missing", "error": "OSError: temporary outage"}],
+        "children": [],
+        "planned": True,
+    }
+    atomic_write_json(state_path, workflow.state)
+
+    reviewed = next(task for task in resume_inspect(job, config) if task.job_id == phase.id)
+    assert "Restart the Cofoldia campaign" in reviewed.blockers[0]
+    reused = workflow._phase(name, [], collect_children, config.prediction.compute)
+    assert reused.id == phase.id
+    assert not (directory / "phase_specs.json").exists()

@@ -59,7 +59,7 @@ def search_env(tmp_path, monkeypatch):
             ],
             "databases_dir": databases,
             "colabfold_env_pack_path": pack,
-            "environment_cache_dir": tmp_path / "env-cache",
+            "engine_env_cache_dir": tmp_path / "env-cache",
             "msa_cache_dir": tmp_path / "msa-cache",
             "run_directory": tmp_path / f"run{counter['run']}",
             "registry_path": tmp_path / "registry.sqlite",
@@ -111,7 +111,7 @@ def test_node_local_cache_dir_keeps_submit_host_symlinks(search_env, tmp_path):
     target.mkdir(parents=True)
     (tmp_path / "scratch").symlink_to(target)
     cache = tmp_path / "scratch" / "user" / "envs"
-    assert search_env["make"](environment_cache_dir=cache).environment_cache_dir == cache
+    assert search_env["make"](engine_env_cache_dir=cache).engine_env_cache_dir == cache
 
 
 def test_validation(search_env):

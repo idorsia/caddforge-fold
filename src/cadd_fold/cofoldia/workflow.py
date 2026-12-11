@@ -63,7 +63,7 @@ from .collectors import (
     collect_docking,
 )
 from .config import CofoldiaConfig
-from .phase_preparation import prepare_children, store_specs
+from .phase_preparation import prepare_children, retryable_preparation, store_specs
 from .prediction_results import prediction_outcomes, prediction_phase_name as _predict_phase_name
 
 LOGGER_NAME = "cadd_fold.cofoldia"
@@ -432,7 +432,7 @@ class CofoldiaWorkflow(Workflow):
             "databases": msa.databases.model_dump(mode="json"),
             "search": msa.search.model_dump(mode="json"),
             "colabfold_env_pack_path": msa.colabfold_env_pack_path,
-            "environment_cache_dir": self.config.environment_cache_dir,
+            "engine_env_cache_dir": self.config.engine_env_cache_dir,
             "msa_cache_dir": msa.msa_cache_dir,
             "lock_wait_minutes": msa.lock_wait_minutes,
         }
@@ -441,7 +441,7 @@ class CofoldiaWorkflow(Workflow):
         if entry is None:
             probe = ColabFoldSearchConfig.model_validate({**settings, **self.config.phase_runtime(msa.compute)})
             try:
-                # The coordinator host's own cache (environment_cache_dir is node-local).
+                # The coordinator host's own cache (engine_env_cache_dir is node-local).
                 from caddforge.core.env_cache import default_environment_cache_root
 
                 missing = ColabFoldSearchWorkflow(probe).uncached_alignments(default_environment_cache_root(None))
@@ -497,7 +497,7 @@ class CofoldiaWorkflow(Workflow):
                         "msa_manifest_path": str(msa_manifest) if msa_manifest else None,
                         "msa": {"on_missing": on_missing},
                         "qc": prediction.qc.model_dump(mode="json"),
-                        "environment_cache_dir": self.config.environment_cache_dir,
+                        "engine_env_cache_dir": self.config.engine_env_cache_dir,
                         "keep_engine_outputs": prediction.keep_engine_outputs,
                         "allow_partial_ensemble": self.config.campaign.allow_partial_ensemble,
                         # Fatal-QC-only jobs are scientific outcomes, not work to retry.
@@ -732,8 +732,13 @@ class CofoldiaWorkflow(Workflow):
             )
             runtime.update(cpu.model_dump(exclude_none=True, exclude={"backend", "sbatch_options"}))
         if entry is not None:
+            directory = Path(entry["run_directory"])
+            parent = Job.from_metadata_dict(json.loads((directory / "metadata.json").read_text()))
+            previous = read_task_result(parent)
+            if previous is not None and previous.status == JobStatus.COMPLETED:
+                return parent
             # The persisted collector profile is authoritative for earlier campaigns.
-            config_path = Path(entry["run_directory"]) / "config.json"
+            config_path = directory / "config.json"
             collector_config = BaseConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
         else:
             collector_config = BaseConfig.model_validate(runtime)
@@ -760,7 +765,6 @@ class CofoldiaWorkflow(Workflow):
         submit_task_graph(
             parent, tasks, finalizer, bulk_options=bulk,
             bulk_config=tasks[0].config if bulk is not None and cpu_prediction_collector else None,
-            extend_completed=bool(entry.get("preparation_history")),
         )
         return parent
 
@@ -1305,8 +1309,6 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
     """Recovery actions from the persisted phase ledger (no scientific work)."""
     from caddforge.core.job_resume import ResumeTask
 
-    from .phase_preparation import retryable_preparation
-
     state_path = Path(job.run_directory) / STATE_FILE
     if state_path.is_symlink() or state_path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("Cofoldia state exceeds the resume inspection budget")
@@ -1316,13 +1318,19 @@ def resume_inspect(job: Job, config: CofoldiaConfig) -> list:
     for name, entry in state["phases"].items():
         parent = Job.from_metadata_dict(json.loads((Path(entry["run_directory"]) / "metadata.json").read_text()))
         result = read_task_result(parent)
-        if any(retryable_preparation(item) for item in entry.get("preparation_failures", [])):
-            action = "retry incomplete child preparation"
-        elif result and result.status == JobStatus.COMPLETED:
+        pending_preparation = any(retryable_preparation(item) for item in entry.get("preparation_failures", []))
+        blockers = ()
+        if result and result.status == JobStatus.COMPLETED:
             action = "reuse completed phase"
+            if pending_preparation:
+                blockers = (
+                    f"Phase {name} was marked complete with unprepared children. Restart the Cofoldia campaign.",
+                )
+        elif pending_preparation:
+            action = "retry incomplete child preparation"
         else:
             action = "resubmit incomplete children"
-        tasks.append(ResumeTask(parent.id, name, action, evidence=evidence))
+        tasks.append(ResumeTask(parent.id, name, action, evidence=evidence, blockers=blockers))
     return tasks
 
 

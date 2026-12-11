@@ -279,7 +279,7 @@ class PredictWorkflow(Workflow):
             microstates = self._retain_ligands(reviewed, output)
             templates = self._prepare_templates(reviewed, output)
             requests = self._requests(microstates, reviewed, templates)
-            cache_root = self.config.environment_cache_dir or default_environment_cache_root(
+            cache_root = self.config.engine_env_cache_dir or default_environment_cache_root(
                 context.scratch_dir if context.allocated_runtime else None
             )
             runs = [

@@ -357,7 +357,7 @@ def predict_config(predict_inputs):
                     "diffusion_samples": 2,
                 }
             ],
-            "environment_cache_dir": root / "env-cache",
+            "engine_env_cache_dir": root / "env-cache",
             "run_directory": root / "run",
             "registry_path": root / "registry.sqlite",
             # Serial by default so monkeypatched module functions apply; see the parallel test.

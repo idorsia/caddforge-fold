@@ -179,7 +179,7 @@ class DatabasesWorkflow(Workflow):
             yield Programs(mmseqs=None, pigz=shutil.which("pigz"), env={}, threads=threads, logs=logs)
             return
         reviewed = job.metadata.get("reviewed_inputs", {}).get("colabfold_env_pack_sha256")
-        cache_root = self.config.environment_cache_dir or default_environment_cache_root(
+        cache_root = self.config.engine_env_cache_dir or default_environment_cache_root(
             context.scratch_dir if context.allocated_runtime else None
         )
         report_stage("environment", summary="Acquiring verified ColabFold environment")

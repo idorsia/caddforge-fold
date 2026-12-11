@@ -36,7 +36,7 @@ from pydantic import (
 from ..colabfold.config import DatabaseSelection, SearchDatabases, SearchSettings
 from ..engines.registry import ENGINES, engine_ids, example_settings
 from ..predict.config import ProteinChain, QCOptions, parse_pocket_residue
-from ..runtime import node_local_path
+from ..runtime import EngineEnvCacheDir
 from .presets import PHASE_FIELDS, PRESET_NAMES
 from .presets import apply as apply_preset
 
@@ -451,7 +451,7 @@ class CofoldiaConfig(BaseConfig):
             "its env_pack_path and parameters, or enabled: false to opt out."
         ),
     )
-    environment_cache_dir: Path | None = Field(
+    engine_env_cache_dir: EngineEnvCacheDir = Field(
         default=None, description="Node-local cache for engine and ColabFold environment packs."
     )
     campaign: CampaignSettings = Field(default_factory=CampaignSettings)
@@ -486,11 +486,6 @@ class CofoldiaConfig(BaseConfig):
     @classmethod
     def _absolute(cls, value: Path | None) -> Path | None:
         return None if value is None else Path(os.path.expandvars(str(value))).expanduser().resolve()
-
-    @field_validator("environment_cache_dir")
-    @classmethod
-    def _node_local(cls, value: Path | None) -> Path | None:
-        return None if value is None else node_local_path(value)
 
     @model_validator(mode="after")
     def _validate(self) -> CofoldiaConfig:

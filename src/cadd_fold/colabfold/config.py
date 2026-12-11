@@ -10,7 +10,7 @@ from typing import Any, Literal
 from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ..runtime import node_local_path
+from ..runtime import EngineEnvCacheDir
 from ..sequences import normalize_sequence, read_fasta, validate_chain_ids
 
 _QUERY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -197,7 +197,7 @@ class ColabFoldSearchConfig(BaseConfig):
     databases: SearchDatabases = Field(default_factory=SearchDatabases)
     search: SearchSettings = Field(default_factory=SearchSettings)
     colabfold_env_pack_path: Path = Field(description="ColabFold environment pack (colabfold + MMseqs2).")
-    environment_cache_dir: Path | None = Field(
+    engine_env_cache_dir: EngineEnvCacheDir = Field(
         default=None, description="Node-local cache for the unpacked environment pack."
     )
     msa_cache_dir: Path | None = Field(
@@ -220,11 +220,6 @@ class ColabFoldSearchConfig(BaseConfig):
         if len(set(paths)) != len(paths):
             raise ValueError("fasta_paths must be unique")
         return paths
-
-    @field_validator("environment_cache_dir")
-    @classmethod
-    def _node_local(cls, value: Path | None) -> Path | None:
-        return None if value is None else node_local_path(value)
 
     @model_validator(mode="after")
     def _validate(self) -> ColabFoldSearchConfig:

@@ -44,7 +44,7 @@ def db_env(tmp_path, range_server, monkeypatch):
             "databases_dir": tmp_path / "databases",
             "work_dirs": [tmp_path / "work1", tmp_path / "work2"],
             "colabfold_env_pack_path": pack,
-            "environment_cache_dir": tmp_path / "env-cache",
+            "engine_env_cache_dir": tmp_path / "env-cache",
             "databases": databases,
             "run_directory": tmp_path / f"run_{len(list(tmp_path.glob('run_*')))}",
             "registry_path": tmp_path / "registry.sqlite",

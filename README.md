@@ -54,6 +54,9 @@ entries of `fold/databases` (`openfold3_weights`, `boltz2_weights`, `rf3_weights
 - Engines are not Python dependencies. Each engine runs from its own verified
   conda-pack archive (`engines[].env_pack_path`, with a `.sha256` sidecar created
   by `caddforge pack-env`), unpacked into a node-local cache.
+  Set `engine_env_cache_dir` to override the engine cache location.
+  Existing YAML using `environment_cache_dir` still loads. Use one spelling per
+  config. The separate `slurm_env_cache_dir` controls the Slurm worker environment.
 - All infrastructure paths are ordinary job-config fields; there are no site
   defaults.
 - Execution is local by default: local MSA search, no template search, no runtime

@@ -9,7 +9,7 @@ from caddforge.config import BaseConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..engines.registry import EngineSettings, engine_ids, example_settings
-from ..runtime import node_local_path
+from ..runtime import EngineEnvCacheDir
 from ..sequences import normalize_sequence, validate_chain_ids
 from ..templates import TemplateSpec
 
@@ -122,7 +122,7 @@ class PredictConfig(BaseConfig):
     )
     msa: MSAOptions = Field(default_factory=MSAOptions)
     qc: QCOptions = Field(default_factory=QCOptions)
-    environment_cache_dir: Path | None = Field(
+    engine_env_cache_dir: EngineEnvCacheDir = Field(
         default=None,
         description=(
             "Node-local cache for unpacked engine environments; defaults to the scratch "
@@ -164,8 +164,6 @@ class PredictConfig(BaseConfig):
         self.ligands_path = Path(self.ligands_path).expanduser().resolve()
         if self.msa_manifest_path is not None:
             self.msa_manifest_path = Path(self.msa_manifest_path).expanduser().resolve()
-        if self.environment_cache_dir is not None:
-            self.environment_cache_dir = node_local_path(self.environment_cache_dir)
         chain_ids = [chain_id for chain in self.protein_chains for chain_id in chain.chain_ids]
         if len(set(chain_ids)) != len(chain_ids):
             raise ValueError("Protein chain ids must be unique")

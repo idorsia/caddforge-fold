@@ -480,7 +480,7 @@ def test_engine_reads_the_verified_staged_checkpoint(predict_config, predict_inp
     staged = Path(invocation["checkpoint"])
     digest = hashlib.sha256(predict_inputs["checkpoint"].read_bytes()).hexdigest()
     assert staged != predict_inputs["checkpoint"]
-    assert staged.is_relative_to(config.environment_cache_dir / "files")
+    assert staged.is_relative_to(config.engine_env_cache_dir / "files")
     assert hashlib.sha256(staged.read_bytes()).hexdigest() == digest
     provenance = json.loads(result.paths["provenance"].read_text())
     engine = provenance["engines"][0]
@@ -606,7 +606,7 @@ def test_predict_restages_damaged_cached_checkpoint(predict_config, predict_inpu
     _, first = _run(config)
     assert first.status == JobStatus.COMPLETED
     digest = hashlib.sha256(predict_inputs["checkpoint"].read_bytes()).hexdigest()
-    cached = next((config.environment_cache_dir / "files" / digest).iterdir())
+    cached = next((config.engine_env_cache_dir / "files" / digest).iterdir())
     cached.write_bytes(b"X" * cached.stat().st_size)
     _, second = _run(predict_config(run_directory=predict_inputs["root"] / "run2"))
     assert second.status == JobStatus.COMPLETED
