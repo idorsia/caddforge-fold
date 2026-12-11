@@ -510,6 +510,8 @@ class PredictWorkflow(Workflow):
         output: Path, requests: list[ComplexRequest],
     ) -> dict[str, list[str]]:
         """Read labels with the RDKit version used for the engine's own feature generation."""
+        if engine not in {"openfold3", "boltz", "rf3"}:
+            return {}
         script = Path(__file__).resolve().parents[1] / "engines" / "atom_labels.py"
         source = work / "ligand_smiles.json"
         target = output / "inputs" / "ligand_atom_names.json"

@@ -87,6 +87,7 @@ def prepare_children(
             pending[key] = {
                 "key": key, "error": f"{type(error).__name__}: {error}",
                 "metadata": spec["metadata"], "retryable": isinstance(error, OSError),
+                "attempt": int(previous.get("attempt", 1)) + 1 if previous else 1,
             }
         else:
             child.metadata["cofoldia"] = {**spec["metadata"], "key": key, "phase": name}

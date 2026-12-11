@@ -952,7 +952,10 @@ def test_hypothesis_ports_keep_legacy_paths_and_expose_complexes(tmp_path):
         structures: list[Path]
 
     manifest = tmp_path / "hypotheses.csv"
-    manifest.write_text("receptor_file,complex_file,minimized_complex_file\nreceptor.pdb,complex.cif,minimized.pdb\n")
+    manifest.write_text(
+        "receptor_file,complex_file,minimized_complex_file,pose_file,minimized_pose_file\n"
+        "receptor.pdb,complex.cif,minimized.pdb,ligand.sdf,minimized.sdf\n"
+    )
     result = Result("fold-job", "cofoldia", JobStatus.COMPLETED,
                     paths={"hypotheses": manifest, "microstates": manifest, "result_record": manifest})
     spec = PipelineSpec.model_validate({"name": "cofold", "stages": [{"id": "fold", "tool": "fold/cofoldia"}]})
