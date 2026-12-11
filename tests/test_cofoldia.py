@@ -513,6 +513,37 @@ def test_gpus_per_engine_sets_parallel_prediction_jobs(cofoldia_config, ensemble
     assert len(state["prediction_groups"]) == 3
 
 
+def test_prediction_views_follow_library_order_with_interleaved_groups(tmp_path):
+    from cadd_fold.cofoldia.prediction_results import prediction_outcomes
+    from cadd_fold.manifest import write_csv
+
+    planned = []
+    completed = []
+    for key, members in [("first", ["a", "c"]), ("second", ["b", "d"])]:
+        summary = tmp_path / f"{key}-microstates.csv"
+        poses = tmp_path / f"{key}-poses.csv"
+        write_csv(summary, ("microstate_id", "execution_complete"), [
+            {"microstate_id": member, "execution_complete": True} for member in members
+        ])
+        write_csv(poses, ("microstate_id", "pose_id"), [
+            {"microstate_id": member, "pose_id": member} for member in members
+        ])
+        planned.append({"key": key, "metadata": {"microstates": members}})
+        completed.append({"key": key, "paths": {"microstates": summary, "usable_pose_manifest": poses}})
+    state = {
+        "chunks": [{"index": 0, "microstates": ["a", "b"]}, {"index": 1, "microstates": ["d", "c"]}],
+        "phases": {"predict-openfold3": {"children": planned}},
+    }
+    failures = {}
+    results = prediction_outcomes(tmp_path, state, {"openfold3": {"children": completed}}, failures,
+                                  allow_partial_ensemble=False)
+
+    assert not failures
+    assert [[_rows(path)[0]["pose_id"] for path in chunk["usable_manifests"]] for chunk in results] == [
+        ["a", "b"], ["d", "c"],
+    ]
+
+
 def test_prediction_groups_keep_ligand_microstates_together(cofoldia_config, tmp_path):
     from conftest import write_ligands
 

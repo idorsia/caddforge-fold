@@ -22,28 +22,35 @@ def prediction_outcomes(
     """Check the entire ensemble before producing ordered downstream views."""
     chunks = state["chunks"]
     chunk_of = {member: chunk["index"] for chunk in chunks for member in chunk["microstates"]}
-    views: dict[int, list[str]] = {chunk["index"]: [] for chunk in chunks}
+    view_order: dict[int, dict[tuple[str, str], None]] = {chunk["index"]: {} for chunk in chunks}
+    views: dict[int, dict[tuple[str, str], str]] = {chunk["index"]: {} for chunk in chunks}
     manifests: list[tuple[str, str, Path]] = []
     for engine, record in records.items():
         entry = state["phases"][prediction_phase_name(engine)]
         results = {child["key"]: child for child in record["children"]}
-        owned: set[str] = set()
-        # A chunk used library order to visit its prediction groups. Group
-        # order remains the same across chunk views.
+        owners: dict[str, tuple[str, bool, str]] = {}
         planned = [*entry["children"], *entry.get("preparation_failures", [])]
         for item in planned:
             child = results.get(item["key"], {})
             paths = child.get("paths", {})
             executed = _executed_microstates(paths.get("microstates"), allow_partial_ensemble)
+            reason = item.get("error") or child.get("error") or "prediction job produced no result"
             for member in _job_microstates(item, chunks):
-                owned.add(member)
-                if not executed.get(member, False):
-                    reason = item.get("error") or child.get("error") or "prediction job produced no result"
-                    failures.setdefault(member, f"prediction ({engine}): {reason}")
+                owners[member] = (item["key"], executed.get(member, False), reason)
             if usable := paths.get("usable_pose_manifest"):
                 manifests.append((engine, item["key"], Path(usable)))
-        for member in chunk_of.keys() - owned:
-            failures.setdefault(member, f"prediction ({engine}): no prediction job was planned")
+        for chunk in chunks:
+            order = view_order[chunk["index"]]
+            # A chunk encounters prediction jobs in its ligand library order.
+            for member in chunk["microstates"]:
+                owner = owners.get(member)
+                if owner is None:
+                    failures.setdefault(member, f"prediction ({engine}): no prediction job was planned")
+                    continue
+                key, complete, reason = owner
+                order[engine, key] = None
+                if not complete:
+                    failures.setdefault(member, f"prediction ({engine}): {reason}")
 
     eligible = chunk_of if allow_partial_ensemble else {
         member: chunk for member, chunk in chunk_of.items() if member not in failures
@@ -53,14 +60,23 @@ def prediction_outcomes(
             continue
         grouped: dict[int, list[dict[str, str]]] = {}
         rows = _rows(manifest)
+        source = (engine, key)
         for row in rows:
-            chunk = eligible.get(row["microstate_id"])
-            if chunk is not None:
+            chunk = eligible.get(row.get("microstate_id", ""))
+            if chunk is not None and source in view_order[chunk]:
                 grouped.setdefault(chunk, []).append(row)
         for chunk, selected in grouped.items():
             view = _chunk_view(root, manifest, selected, len(rows), engine, key, chunk)
-            views[chunk].append(str(view))
-    return [{**chunk, "usable_manifests": views[chunk["index"]]} for chunk in chunks]
+            views[chunk][source] = str(view)
+
+    outcomes = []
+    for chunk in chunks:
+        index = chunk["index"]
+        available = views[index]
+        manifests_in_order = [available[source] for source in view_order[index] if source in available]
+        outcomes.append({**chunk, "usable_manifests": manifests_in_order})
+    return outcomes
+
 
 def _job_microstates(item: dict[str, Any], chunks: list[dict[str, Any]]) -> list[str]:
     """Microstates one prediction job covers (earlier campaigns record only the chunk)."""
