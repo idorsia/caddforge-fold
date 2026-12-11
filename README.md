@@ -2,7 +2,7 @@
 
 Protein–ligand cofolding (Cofoldia) for the CADDForge toolbox.
 
-Status: development pilot. Tools:
+Version **0.1.0** is the first release candidate. Tools:
 
 - `fold/databases`: download, verify, install and activate the ColabFold MMseqs2
   databases (`uniref30_2601`, `colabfold_envdb_2023` by default) and model
@@ -33,8 +33,9 @@ Status: development pilot. Tools:
 - Engine adapters must pass `cadd_fold.engines.conformance`
   (`tests/test_engine_conformance.py` runs it for every registered engine).
 
-See `COFOLDIA_ARCHITECTURE_PLAN.md` in the CADDForge workspace and the Fold guide
-in `caddforge-docs` (`docs/plugins/fold.md`) for configuration and outputs.
+The [Fold guide](https://github.com/idorsia/caddforge-docs/blob/main/docs/plugins/fold.md)
+describes configuration and outputs. After publication, install the plugin in a
+separate environment with `python -m pip install caddforge-fold==0.1.0`.
 
 ```bash
 caddforge show-config fold databases > databases.yaml       # once per site
