@@ -151,7 +151,15 @@ class DatabasesConfig(BaseConfig):
     )
     databases: list[DatabaseRequest] = Field(min_length=1)
     activate: bool = Field(default=True, description="Activate installed versions in active.json.")
-    keep_archives: bool = Field(default=True, description="Keep archives in archive_dir after installation.")
+    keep_archives: bool = Field(
+        default=True,
+        description=(
+            "Keep archives in archive_dir after installation. Retention applies to the MMseqs2 "
+            "recipes, whose installation is a derived product that would otherwise require "
+            "downloading hundreds of gigabytes again. Model parameters are downloaded into their "
+            "installation and never occupy archive_dir."
+        ),
+    )
     dry_run: bool = Field(
         default=False, description="Report the plan and upstream availability without downloading."
     )

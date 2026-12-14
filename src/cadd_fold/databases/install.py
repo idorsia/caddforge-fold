@@ -147,11 +147,23 @@ def ensure_archive(
     settings: DownloadSettings,
     progress: Progress,
     owner: dict[str, Any],
+    *,
+    lock_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Download (or reuse) and verify one archive.
 
     An existing file with a sidecar and the catalogue size is reused without
     rehashing; an existing file without a sidecar is hashed and adopted.
+
+    Args:
+        archive: Catalogue archive to obtain.
+        archive_dir: Directory the file is downloaded into.
+        settings: Transfer settings.
+        progress: Stage factory for byte progress.
+        owner: Lock owner identity.
+        lock_dir: Directory holding the advisory lock; ``archive_dir`` by
+            default. Downloads that target a staging directory keep their lock
+            outside it, so no lock file is published with the installation.
 
     Returns:
         dict: Archive record (path, size, SHA-256, provenance).
@@ -160,7 +172,7 @@ def ensure_archive(
         InstallError: On size or digest mismatch.
     """
     path = archive_dir / archive.filename
-    with exclusive_lock(archive_dir / ".locks" / f"{archive.filename}.lock", owner):
+    with exclusive_lock((lock_dir or archive_dir) / ".locks" / f"{archive.filename}.lock", owner):
         record: dict[str, Any] = {"filename": archive.filename, "url": archive.url, "path": str(path)}
         digest = read_sidecar(path) if path.is_file() else None
         size_ok = path.is_file() and (archive.size_bytes is None or path.stat().st_size == archive.size_bytes)
@@ -412,6 +424,78 @@ class InstallRequest:
     index: str
 
 
+def _obtain_parameters(
+    entry: CatalogEntry,
+    archive_dir: Path,
+    staging: Path,
+    target: Path,
+    databases_dir: Path,
+    settings: DownloadSettings,
+    progress: Progress,
+    owner: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Obtain the files of a ``file`` entry directly in the staging directory.
+
+    The installed file of a ``file`` entry is the downloaded file, so it is
+    fetched straight into staging and published by the usual rename: there is no
+    separate archive and therefore nothing to retain, copy or verify twice. Its
+    sidecar and download record are written beside it and published with it.
+
+    A file already present in ``archive_dir`` (a manual provisioning, or a
+    download from an earlier release) is verified and renamed into staging
+    instead of being downloaded again; a rename across filesystems falls back to
+    a verified copy.
+
+    Args:
+        entry: Catalogue entry being installed.
+        archive_dir: Directory searched for an already-present file.
+        staging: Staging directory of this entry.
+        target: Published directory, recorded as the file's location.
+        databases_dir: Root holding the advisory locks.
+        settings: Transfer settings.
+        progress: Stage factory for byte progress.
+        owner: Lock owner identity.
+
+    Returns:
+        tuple: Archive records and, per filename, how the file was obtained
+        (``downloaded``, ``adopted`` or ``staged``).
+    """
+    records: list[dict[str, Any]] = []
+    sources: dict[str, str] = {}
+    for archive in entry.archives:
+        existing = archive_dir / archive.filename
+        staged = staging / archive.filename
+        if existing.is_file() and not staged.exists():
+            record = ensure_archive(archive, archive_dir, settings, progress, owner)
+            _move_verified(existing, staged)
+            record["source"] = f"{record['source']} in {archive_dir}"
+            sources[archive.filename] = "adopted"
+        else:
+            present = staged.is_file()
+            record = ensure_archive(archive, staging, settings, progress, owner, lock_dir=databases_dir)
+            sources[archive.filename] = "staged" if present else "downloaded"
+        record["path"] = str(target / archive.filename)
+        records.append(record)
+    return records, sources
+
+
+def _move_verified(source: Path, destination: Path) -> None:
+    """Rename a verified file, falling back to a verified copy across filesystems."""
+    for suffix in ("", ".sha256", ".download.json"):
+        origin = Path(f"{source}{suffix}")
+        if not origin.is_file():
+            continue
+        target = Path(f"{destination}{suffix}")
+        try:
+            os.replace(origin, target)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            copy_verified(origin, target)
+            origin.unlink()
+    logger.info("Took %s from the archive directory into the installation", source.name)
+
+
 def install_entry(
     request: InstallRequest,
     *,
@@ -426,6 +510,12 @@ def install_entry(
     reserve_bytes: int,
 ) -> EntryReport:
     """Download, build, verify and publish one database version.
+
+    Archive-based recipes download into ``archive_dir`` and build a derived
+    installation from it; ``keep_archives`` decides whether that archive
+    survives. ``file`` entries (model parameters) are downloaded straight into
+    the staging directory and published by the same rename, so they never
+    occupy ``archive_dir`` and have no archive to retain.
 
     Returns:
         EntryReport: ``installed`` or ``present`` (already published).
@@ -444,17 +534,20 @@ def install_entry(
         # Another job may have published while this one waited for the lock.
         if (target / READY_FILE).is_file():
             return _present(entry, target)
-        archives = [ensure_archive(archive, archive_dir, settings, progress, owner) for archive in entry.archives]
         staging = databases_dir / ".staging" / entry.entry_id
         staging.mkdir(parents=True, exist_ok=True)
         details: dict[str, Any] = {}
         if entry.recipe == "file":
+            archives, sources = _obtain_parameters(
+                entry, archive_dir, staging, target, databases_dir, settings, progress, owner
+            )
             for archive in entry.archives:
-                copy_verified(archive_dir / archive.filename, staging / archive.filename)
                 digest = next(a["sha256"] for a in archives if a["filename"] == archive.filename)
                 (staging / f"{archive.filename}.sha256").write_text(f"{digest}  {archive.filename}\n", encoding="utf-8")
+            details["obtained"] = sources
             database = {"gpu_compatible": None, "dbtype": "file"}
         else:
+            archives = [ensure_archive(archive, archive_dir, settings, progress, owner) for archive in entry.archives]
             if entry.recipe == "mmseqs_prebuilt":
                 for archive in entry.archives:
                     _extract_once(archive_dir / archive.filename, staging, programs, progress, archive.members,
@@ -507,7 +600,7 @@ def install_entry(
         digest = file_sha256(staging / MANIFEST_FILE)
         (staging / READY_FILE).write_text(f"{digest}\n", encoding="utf-8")
         os.rename(staging, target)
-        if not keep_archives:
+        if not keep_archives and entry.recipe != "file":
             for archive in entry.archives:
                 (archive_dir / archive.filename).unlink(missing_ok=True)
     return EntryReport(

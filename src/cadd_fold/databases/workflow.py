@@ -247,12 +247,15 @@ class DatabasesWorkflow(Workflow):
             archives = []
             for archive in entry.archives:
                 local = self.config.archive_dir / archive.filename
+                # Model parameters live in the installation, not in archive_dir.
+                installed = entry.recipe == "file" and (target / archive.filename).is_file()
                 archives.append(
                     {
                         "filename": archive.filename,
                         "size_bytes": archive.size_bytes,
-                        "local": local.is_file(),
-                        "local_verified": Path(f"{local}.sha256").is_file(),
+                        "local": local.is_file() or installed,
+                        "local_verified": Path(f"{local}.sha256").is_file()
+                        or (installed and Path(f"{target / archive.filename}.sha256").is_file()),
                         "upstream": check_remote(archive, self.config.download.timeout_seconds),
                     }
                 )
@@ -261,6 +264,7 @@ class DatabasesWorkflow(Workflow):
                     **_describe(entry),
                     "installed": (target / READY_FILE).is_file(),
                     "manifest": str(target / MANIFEST_FILE),
+                    "keep_archive": entry.recipe != "file" and self.config.keep_archives,
                     "archives": archives,
                     "download_bytes": sum(
                         a["size_bytes"] or 0 for a in archives if not a["local"]

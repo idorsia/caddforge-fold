@@ -417,3 +417,170 @@ def test_leased_locks_expire_across_hosts(tmp_path):
         time.sleep(0.2)
         assert json.loads(lock.read_text())["heartbeat_at"] > first["heartbeat_at"]
     assert not lock.exists()
+
+
+def test_parameters_are_downloaded_into_their_installation(db_env):
+    """Model parameters never occupy archive_dir; databases still keep their archive."""
+    make, custom = db_env["make"], db_env["custom"]
+    upstream = db_env["server"].root
+    (upstream / "weights.pt").write_bytes(b"parameters")
+    config = make(
+        [
+            custom("u", "a", "uniref_a.db.tar.gz", "uniref_a_db"),
+            custom("w", "1", "weights.pt", "weights.pt", role="weights", recipe="file"),
+        ]
+    )
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+
+    # The processed database keeps its archive: re-extraction must not re-download.
+    assert (config.archive_dir / "uniref_a.db.tar.gz").is_file()
+    assert (config.archive_dir / "uniref_a.db.tar.gz.sha256").is_file()
+
+    # The parameter file exists exactly once, in its installation.
+    installed = config.databases_dir / "w_1" / "weights.pt"
+    assert installed.read_bytes() == b"parameters"
+    assert not (config.archive_dir / "weights.pt").exists()
+    manifest = json.loads((config.databases_dir / "w_1" / "install_manifest.json").read_text())
+    assert manifest["details"]["obtained"] == {"weights.pt": "downloaded"}
+    assert manifest["archives"][0]["path"] == str(installed)
+    # Sidecar and download record are published with the file.
+    assert (config.databases_dir / "w_1" / "weights.pt.download.json").is_file()
+    assert (config.databases_dir / "w_1" / "weights.pt.sha256").read_text().split()[0] == manifest["archives"][0][
+        "sha256"
+    ]
+    # No transfer state or advisory lock is published inside the installation.
+    assert sorted(p.name for p in (config.databases_dir / "w_1").iterdir()) == [
+        "READY",
+        "install_manifest.json",
+        "weights.pt",
+        "weights.pt.download.json",
+        "weights.pt.sha256",
+    ]
+
+
+def test_parameter_download_resumes_in_the_installation(db_env):
+    """An interrupted parameter download resumes instead of restarting."""
+    import hashlib
+
+    make, custom = db_env["make"], db_env["custom"]
+    upstream = db_env["server"].root
+    payload = b"parameters" * 2048
+    (upstream / "weights.pt").write_bytes(payload)
+    config = make(
+        [custom("w", "1", "weights.pt", "weights.pt", role="weights", recipe="file")],
+        colabfold_env_pack_path=None,
+    )
+    staging = config.databases_dir / ".staging" / "w_1"
+    staging.mkdir(parents=True)
+    (staging / "weights.pt").write_bytes(payload)
+    requests_before = len(db_env["server"].requests)
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    manifest = json.loads((config.databases_dir / "w_1" / "install_manifest.json").read_text())
+    assert manifest["details"]["obtained"] == {"weights.pt": "staged"}
+    assert manifest["archives"][0]["sha256"] == hashlib.sha256(payload).hexdigest()
+    # The staged file was adopted and hashed, never fetched again.
+    assert not any(
+        method == "GET" for method, _, _ in db_env["server"].requests[requests_before:]
+    )
+
+
+def test_manually_provided_parameter_file_is_adopted(db_env):
+    """A file already in archive_dir is taken over rather than downloaded again."""
+    import hashlib
+
+    make, custom = db_env["make"], db_env["custom"]
+    upstream = db_env["server"].root
+    payload = b"parameters"
+    (upstream / "weights.pt").write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    config = make(
+        [custom("w", "1", "weights.pt", "weights.pt", role="weights", recipe="file")],
+        colabfold_env_pack_path=None,
+    )
+    config.archive_dir.mkdir(parents=True)
+    archive = config.archive_dir / "weights.pt"
+    archive.write_bytes(payload)
+    Path(f"{archive}.sha256").write_text(f"{digest}  weights.pt\n")
+    inode = archive.stat().st_ino
+    requests_before = len(db_env["server"].requests)
+
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    installed = config.databases_dir / "w_1" / "weights.pt"
+    # Renamed, not copied: the provided inode is the installed file.
+    assert installed.stat().st_ino == inode
+    assert not archive.exists() and not Path(f"{archive}.sha256").exists()
+    manifest = json.loads((config.databases_dir / "w_1" / "install_manifest.json").read_text())
+    assert manifest["details"]["obtained"] == {"weights.pt": "adopted"}
+    assert str(config.archive_dir) in manifest["archives"][0]["source"]
+    assert not any(
+        method == "GET" for method, _, _ in db_env["server"].requests[requests_before:]
+    )
+
+
+def test_adopting_a_parameter_file_falls_back_to_a_verified_copy(db_env, monkeypatch):
+    """A rename over a filesystem boundary (EXDEV) still installs the file."""
+    import errno
+    import hashlib
+
+    from cadd_fold.databases import install
+
+    make, custom = db_env["make"], db_env["custom"]
+    upstream = db_env["server"].root
+    payload = b"parameters"
+    (upstream / "weights.pt").write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    original = os.replace
+
+    def crossing(source, destination, *args, **kwargs):
+        if str(source).endswith(("weights.pt", "weights.pt.sha256")):
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source))
+        return original(source, destination, *args, **kwargs)
+
+    config = make(
+        [custom("w", "1", "weights.pt", "weights.pt", role="weights", recipe="file")],
+        colabfold_env_pack_path=None,
+    )
+    config.archive_dir.mkdir(parents=True)
+    archive = config.archive_dir / "weights.pt"
+    archive.write_bytes(payload)
+    Path(f"{archive}.sha256").write_text(f"{digest}  weights.pt\n")
+    monkeypatch.setattr(install.os, "replace", crossing)
+
+    _, result = _run(config)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    installed = config.databases_dir / "w_1" / "weights.pt"
+    assert installed.read_bytes() == payload
+    assert not archive.exists(), "the source must not be left behind after a fallback copy"
+    assert json.loads(
+        (config.databases_dir / "w_1" / "install_manifest.json").read_text()
+    )["details"]["obtained"] == {"weights.pt": "adopted"}
+
+
+def test_dry_run_reports_installed_parameters_as_local(db_env):
+    """A published parameter file is not reported as pending download."""
+    make, custom = db_env["make"], db_env["custom"]
+    upstream = db_env["server"].root
+    (upstream / "weights.pt").write_bytes(b"parameters")
+    entry = custom("w", "1", "weights.pt", "weights.pt", role="weights", recipe="file")
+    installed = make([entry], colabfold_env_pack_path=None)
+    _, result = _run(installed)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+
+    _, result = _run(
+        make(
+            [entry],
+            colabfold_env_pack_path=None,
+            archive_dir=installed.archive_dir,
+            databases_dir=installed.databases_dir,
+            dry_run=True,
+        )
+    )
+    assert result.status == JobStatus.COMPLETED
+    report = json.loads(Path(result.paths["install_report"]).read_text())["entries"][0]
+    assert report["installed"] is True
+    assert report["keep_archive"] is False
+    assert report["archives"][0]["local"] is True and report["archives"][0]["local_verified"] is True
+    assert report["download_bytes"] == 0

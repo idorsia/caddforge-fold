@@ -48,7 +48,9 @@ Environment packs are built from `envs/colabfold-1.6.3/build.sh` (ColabFold 1.6.
 search + MMseqs2 `20-ae60e` GPU build), `envs/openfold3-0.5.1/build.sh`,
 `envs/boltz-community-2.15.2/build.sh` and `envs/rf3-foundry-1.0.0/build.sh`
 (`--from-lock` reproduces the validated lock). Model parameters are catalogue
-entries of `fold/databases` (`openfold3_weights`, `boltz2_weights`, `rf3_weights`).
+entries of `fold/databases` (`openfold3_weights`, `boltz2_weights`, `rf3_weights`)
+and are downloaded directly into their installation directory, so they are stored
+once and never occupy `archive_dir`.
 
 ## Principles
 
