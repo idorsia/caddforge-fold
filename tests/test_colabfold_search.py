@@ -273,10 +273,18 @@ def test_predict_takes_msas_from_manifest(search_env, predict_config):
     reviewed = job.metadata["reviewed_inputs"]
     assert reviewed["msa_manifest"]["sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     expected = (manifest_path.parent / "msas" / "mono" / "A.unpaired.a3m").resolve()
-    assert config.protein_chains[0].unpaired_msa_path == expected
     assert str(expected) in reviewed["msas"]
+    # The configured chains are deliberately left alone: a resolved assignment
+    # held only in memory is lost when the worker config is rebuilt from its
+    # persisted spec, so the manifest stays the carrier and is re-read instead.
+    assert config.protein_chains[0].unpaired_msa_path is None
+    assert reviewed["msa_manifest"]["assignments"]["A"]["unpaired_msa"] == str(expected)
     result = workflow.run(job)
     assert result.status == JobStatus.COMPLETED, result.metrics
+    queries = json.loads(
+        (result.paths["predictions_dir"] / "engine/openfold3/inputs/query.json").read_text()
+    )["queries"]
+    assert queries and all(query["use_msas"] is True for query in queries.values())
 
 
 def test_predict_heteromer_requires_matching_composition(search_env, predict_config):

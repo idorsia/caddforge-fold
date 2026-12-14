@@ -109,7 +109,8 @@ def test_outputs_and_provenance_contract_end_to_end(engine_id, engine_entry, pre
     provenance = json.loads(Path(result.paths["provenance"]).read_text())["engines"][0]
     assert kit.REQUIRED_PROVENANCE <= set(provenance)
     reviewed = job.metadata["reviewed_inputs"]
-    requests = workflow._requests(load_microstates(config.ligands_path), reviewed)
+    chains = workflow._verified_chains(reviewed)
+    requests = workflow._requests(chains, load_microstates(config.ligands_path), reviewed)
     engine = _adapter(engine_id, engine_entry, (3, 4))
     outputs = Path(result.paths["predictions_dir"]) / "engine" / engine_id / "outputs"
     predictions = engine.parse(outputs, requests)

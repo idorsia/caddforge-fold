@@ -67,11 +67,12 @@ from ..templates import (
     align_template,
     prepare_templates,
 )
-from .config import PredictConfig
+from .config import PredictConfig, ProteinChain
 
 LOGGER_NAME = "cadd_fold.predict"
 logger = logging.getLogger(LOGGER_NAME)
 MAX_REPORTED_MISSING = 1000
+MAX_REPORTED_UNASSIGNED = 3
 PUBLICATION_ATTEMPTS = 2
 
 
@@ -111,22 +112,13 @@ class PredictWorkflow(Workflow):
             ValueError: With an actionable message for the first problem found.
         """
         microstates = load_microstates(self.config.ligands_path, id_property=self.config.ligand_id_property)
-        msa_manifest: dict[str, Any] | None = None
-        if self.config.msa_manifest_path is not None:
-            digest, assignments = assign_from_manifest(self.config.protein_chains, self.config.msa_manifest_path)
-            msa_manifest = {"path": str(self.config.msa_manifest_path), "sha256": digest, "assignments": assignments}
+        chains, msa_manifest = self._resolve_chains()
+        self._require_msas(chains)
         msas: dict[str, str] = {}
-        for chain in self.config.protein_chains:
-            if chain.unpaired_msa_path is None:
-                if self.config.msa.on_missing == "fail":
-                    raise ValueError(
-                        f"Chain {','.join(chain.chain_ids)} has no unpaired_msa_path; provide one "
-                        "or set msa.on_missing: single_sequence"
-                    )
-            else:
-                msas[str(chain.unpaired_msa_path)] = validate_msa(chain.unpaired_msa_path, chain.sequence)
-            if chain.paired_msa_path is not None:
-                msas[str(chain.paired_msa_path)] = validate_msa(chain.paired_msa_path, chain.sequence)
+        for chain in chains:
+            for path in (chain.unpaired_msa_path, chain.paired_msa_path):
+                if path is not None:
+                    msas[str(path)] = validate_msa(path, chain.sequence)
         templates = self._review_templates()
         engines = []
         for settings in self.config.enabled_engines():
@@ -165,6 +157,78 @@ class PredictWorkflow(Workflow):
             "engines": engines,
         }
         return microstates, reviewed
+
+    def _resolve_chains(self) -> tuple[list[ProteinChain], dict[str, Any] | None]:
+        """Resolve per-chain alignments from the MSA manifest, on copies of the chains.
+
+        The configured chains are deliberately never modified. Resolved
+        assignments have to survive persistence and rebuilding of the config
+        (Cofoldia rebuilds every worker config from its recorded phase spec), so
+        they are recovered from the manifest wherever they are needed instead of
+        from mutated in-memory state.
+
+        Returns:
+            tuple: Resolved chain copies and the reviewed manifest record
+            (``None`` when no manifest is configured).
+
+        Raises:
+            MSAError: If the manifest is unsupported or lacks a required MSA.
+        """
+        chains = [chain.model_copy(deep=True) for chain in self.config.protein_chains]
+        if self.config.msa_manifest_path is None:
+            return chains, None
+        digest, assignments = assign_from_manifest(chains, self.config.msa_manifest_path)
+        record = {"path": str(self.config.msa_manifest_path), "sha256": digest, "assignments": assignments}
+        return chains, record
+
+    def _require_msas(self, chains: list[ProteinChain]) -> None:
+        """Enforce ``msa.on_missing`` wherever requests are built, not only at submission.
+
+        Raises:
+            ValueError: If ``fail`` is configured and a chain has no alignment.
+        """
+        if self.config.msa.on_missing != "fail":
+            return
+        for chain in chains:
+            if chain.unpaired_msa_path is None:
+                raise ValueError(
+                    f"Chain {','.join(chain.chain_ids)} has no unpaired_msa_path; provide one "
+                    "or set msa.on_missing: single_sequence"
+                )
+
+    def _verified_chains(self, reviewed: dict[str, Any]) -> list[ProteinChain]:
+        """Recover the reviewed alignment assignments and check them before predicting.
+
+        Returns:
+            list: Chains whose alignments match the reviewed record.
+
+        Raises:
+            InputChangedError: If the manifest changed after review, or if a
+                reviewed alignment reaches no chain.
+            ValueError: If a required alignment is missing.
+        """
+        chains, manifest = self._resolve_chains()
+        expected = reviewed.get("msa_manifest")
+        if (manifest is None) != (expected is None):
+            raise InputChangedError(
+                "MSA manifest configuration differs from the reviewed record "
+                f"(configured: {manifest is not None}, reviewed: {expected is not None})"
+            )
+        if manifest is not None and manifest["sha256"] != expected["sha256"]:
+            raise InputChangedError(
+                f"MSA manifest {manifest['path']} changed after review "
+                f"(sha256 {manifest['sha256']}, reviewed {expected['sha256']})"
+            )
+        self._require_msas(chains)
+        assigned = {str(path) for chain in chains
+                    for path in (chain.unpaired_msa_path, chain.paired_msa_path) if path is not None}
+        unassigned = sorted(set(reviewed.get("msas") or {}) - assigned)
+        if unassigned:
+            raise InputChangedError(
+                f"{len(unassigned)} reviewed alignments are assigned to no chain and would be ignored: "
+                f"{unassigned[:MAX_REPORTED_UNASSIGNED]}"
+            )
+        return chains
 
     def _review_templates(self) -> list[dict[str, Any]]:
         """Align every configured template to its chain and record its reviewed digest.
@@ -277,8 +341,9 @@ class PredictWorkflow(Workflow):
                 logger.warning("No reviewed-input record; reviewing inputs now")
                 _, reviewed = self.preflight()
             microstates = self._retain_ligands(reviewed, output)
+            chains = self._verified_chains(reviewed)
             templates = self._prepare_templates(reviewed, output)
-            requests = self._requests(microstates, reviewed, templates)
+            requests = self._requests(chains, microstates, reviewed, templates)
             cache_root = self.config.engine_env_cache_dir or default_environment_cache_root(
                 context.scratch_dir if context.allocated_runtime else None
             )
@@ -291,7 +356,7 @@ class PredictWorkflow(Workflow):
             microstate_rows, metrics, extra, status = self._outcome(runs, requests, rows)
             write_pose_manifests(commit, rows, allow_partial_ensemble=self.config.allow_partial_ensemble)
             write_csv(commit / "microstates.csv", MICROSTATE_COLUMNS, microstate_rows)
-            atomic_write_json(commit / "provenance.json", self._provenance(reviewed, runs))
+            atomic_write_json(commit / "provenance.json", self._provenance(chains, reviewed, runs))
         except Exception as error:
             logger.exception("Prediction failed")
             metrics["error"] = f"{type(error).__name__}: {error}"
@@ -342,13 +407,14 @@ class PredictWorkflow(Workflow):
 
     def _requests(
         self,
+        chains: list[ProteinChain],
         microstates: list[Microstate],
         reviewed: dict[str, Any],
         templates: dict[int, tuple[PreparedTemplate, ...]] | None = None,
     ) -> list[ComplexRequest]:
         msas = reviewed["msas"]
         templates = templates or {}
-        chains = tuple(
+        inputs = tuple(
             ChainInput(
                 chain_ids=tuple(chain.chain_ids),
                 sequence=chain.sequence,
@@ -358,17 +424,17 @@ class PredictWorkflow(Workflow):
                 paired_msa_sha256=msas.get(str(chain.paired_msa_path)) if chain.paired_msa_path else None,
                 templates=templates.get(index, ()),
             )
-            for index, chain in enumerate(self.config.protein_chains)
+            for index, chain in enumerate(chains)
         )
         # Chains without an MSA fall back to their query sequence; MSAs of the
         # other chains are still used. Only an all-missing set disables MSAs.
-        use_msas = any(chain.unpaired_msa is not None for chain in chains)
+        use_msas = any(chain.unpaired_msa is not None for chain in inputs)
         ligand_chain = self.config.ligand_chain_id()
         return [
             ComplexRequest(
                 query_id=f"q{index:05d}",
                 microstate=microstate,
-                chains=chains,
+                chains=inputs,
                 ligand_chain=ligand_chain,
                 pocket=self.config.pocket(),
                 use_msas=use_msas,
@@ -377,6 +443,30 @@ class PredictWorkflow(Workflow):
         ]
 
     # ------------------------------------------------------------------ engine
+    @staticmethod
+    def _verify_staged_msas(engine: BaseEngine, requests: list[ComplexRequest]) -> None:
+        """Fail before inference if a requested alignment reached no native input.
+
+        Engines may decline cross-chain pairing (they record that as an
+        unsupported input), so only the unpaired alignments that decide
+        ``use_msas`` are required here.
+
+        Raises:
+            InputChangedError: If a requested unpaired alignment was not staged.
+        """
+        expected = {
+            str(path)
+            for request in requests if request.use_msas
+            for chain in request.chains
+            if (path := chain.unpaired_msa) is not None
+        }
+        missing = sorted(expected - {str(item.source) for item in engine.staged_msas})
+        if missing:
+            raise InputChangedError(
+                f"Engine {engine.engine_id}: {len(missing)} requested alignments were not staged for "
+                f"inference: {missing[:MAX_REPORTED_UNASSIGNED]}"
+            )
+
     @staticmethod
     def _stage_assets(
         settings: EngineSettingsBase, record: dict[str, Any], cache_root: Path
@@ -445,6 +535,7 @@ class PredictWorkflow(Workflow):
                                                            for chain in request.chains):
                 engine.note_unsupported("structural templates: the engine accepts none; predicted without them")
             inputs = engine.write_inputs(requests, engine_root / "inputs")
+            self._verify_staged_msas(engine, requests)
             atom_names = self._engine_atom_names(engine_id, environment, env, engine_work, engine_root, requests)
             native_out.mkdir(parents=True, exist_ok=True)
             invocations = engine.invocations(environment, inputs, native_out)
@@ -720,7 +811,8 @@ class PredictWorkflow(Workflow):
             row.pop("_query_id", None)
         return microstate_rows, metrics, extra, status
 
-    def _provenance(self, reviewed: dict[str, Any], runs: list[_EngineRun]) -> dict[str, Any]:
+    def _provenance(self, chains: list[ProteinChain], reviewed: dict[str, Any],
+                    runs: list[_EngineRun]) -> dict[str, Any]:
         return {
             "created_at": datetime.now(timezone.utc).isoformat(),
             "reviewed_inputs": reviewed,
@@ -730,7 +822,7 @@ class PredictWorkflow(Workflow):
                     "unpaired_msa": str(chain.unpaired_msa_path) if chain.unpaired_msa_path else None,
                     "paired_msa": str(chain.paired_msa_path) if chain.paired_msa_path else None,
                 }
-                for chain in self.config.protein_chains
+                for chain in chains
             },
             "pocket_residues": self.config.pocket_residues,
             "allow_partial_ensemble": self.config.allow_partial_ensemble,

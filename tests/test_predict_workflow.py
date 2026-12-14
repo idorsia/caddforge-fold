@@ -334,6 +334,82 @@ def test_checkpoint_sidecar_mismatch_fails(predict_config, predict_inputs):
     assert "does not match its reviewed digest" in result.metrics["error"]
 
 
+def _write_msa_manifest(root: Path, alignment: Path, sequence: str = SEQUENCE) -> Path:
+    """Write a minimal ``fold/colabfold-search`` manifest for one alignment."""
+    import hashlib
+
+    manifest = {
+        "kind": "cadd_fold.msa_manifest",
+        "schema_version": 1,
+        "queries": [
+            {
+                "name": "receptor",
+                "chains": [
+                    {
+                        "sequence": sequence,
+                        "unpaired_msa": alignment.name,
+                        "unpaired_msa_sha256": hashlib.sha256(alignment.read_bytes()).hexdigest(),
+                    }
+                ],
+            }
+        ],
+    }
+    path = root / "msa_manifest.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def test_manifest_alignments_survive_a_rebuilt_worker_config(predict_config, predict_inputs):
+    """A config rebuilt from its persisted spec must still predict with its alignments.
+
+    Cofoldia records the original child config and rebuilds every worker config
+    from it, so an alignment resolved only in memory at submission never reaches
+    inference. That silently produced MSA-free receptors, with no failure and no
+    engine error, so the alignment has to be recovered where it is consumed.
+    """
+    from cadd_fold.predict import PredictConfig, PredictWorkflow
+
+    manifest = _write_msa_manifest(predict_inputs["root"], predict_inputs["msa"])
+    config = predict_config(
+        protein_chains=[{"chain_ids": ["A"], "sequence": SEQUENCE}], msa_manifest_path=manifest
+    )
+    job = PredictWorkflow(config).prepare_job()
+    rebuilt = PredictConfig.model_validate_json((Path(job.run_directory) / "config.json").read_text())
+    assert rebuilt.protein_chains[0].unpaired_msa_path is None  # exactly what Cofoldia replays
+
+    result = PredictWorkflow(rebuilt).run(job)
+    assert result.status == JobStatus.COMPLETED, result.metrics
+    queries = json.loads(
+        (result.paths["predictions_dir"] / "engine/openfold3/inputs/query.json").read_text()
+    )["queries"]
+    assert queries
+    for query in queries.values():
+        assert query["use_msas"] is True
+        assert "/unpaired/" in query["chains"][0]["main_msa_file_paths"]
+    provenance = json.loads(result.paths["provenance"].read_text())
+    assert provenance["msa_chains"]["A"]["unpaired_msa"] == str(predict_inputs["msa"])
+    assert [item["source"] for item in provenance["engines"][0]["staged_msas"]] == [str(predict_inputs["msa"])]
+
+
+def test_worker_refuses_to_predict_without_a_required_alignment(predict_config, predict_inputs):
+    """``msa.on_missing: fail`` binds the worker, not only submission."""
+    from cadd_fold.predict import PredictConfig, PredictWorkflow
+
+    manifest = _write_msa_manifest(predict_inputs["root"], predict_inputs["msa"])
+    config = predict_config(
+        protein_chains=[{"chain_ids": ["A"], "sequence": SEQUENCE}], msa_manifest_path=manifest
+    )
+    job = PredictWorkflow(config).prepare_job()
+    assert job.metadata["reviewed_inputs"]["msas"]
+    # The reviewed record keeps its alignment; the replayed config loses the manifest.
+    stripped = PredictConfig.model_validate(
+        {**config.model_dump(mode="json"), "msa_manifest_path": None}
+    )
+    result = PredictWorkflow(stripped).run(job)
+    assert result.status == JobStatus.FAILED
+    assert "MSA manifest configuration differs from the reviewed record" in result.metrics["error"]
+
+
 def test_runner_overrides_cannot_change_owned_settings():
     from cadd_fold.engines import OpenFold3Settings
 

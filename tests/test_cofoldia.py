@@ -324,6 +324,14 @@ def test_msa_phase_reuses_cache_without_search(cofoldia_config, tmp_path, monkey
     assert state["phases"]["msa"]["children"][0]["config"]["backend"] == "local"
     provenance = json.loads(next(job.run_directory.glob("phases/predict-openfold3/group_0000/results/predict/provenance.json")).read_text())
     assert provenance["reviewed_inputs"]["msa_manifest"]["path"].endswith("msa_manifest.json")
+    # The reviewed alignment must reach the engine, not just the provenance record.
+    assert provenance["msa_chains"]["A"]["unpaired_msa"] in provenance["reviewed_inputs"]["msas"]
+    assert provenance["engines"][0]["staged_msas"]
+    queries = json.loads(next(job.run_directory.glob(
+        "phases/predict-openfold3/group_0000/results/predict/engine/openfold3/inputs/query.json"
+    )).read_text())["queries"]
+    assert queries and all(query["use_msas"] is True for query in queries.values())
+    assert all("main_msa_file_paths" in query["chains"][0] for query in queries.values())
     # Docking disabled: hypotheses are the cluster #1 representatives.
     assert all(row["source"] == "cofold" for row in _rows(result.paths["hypotheses"]))
 
