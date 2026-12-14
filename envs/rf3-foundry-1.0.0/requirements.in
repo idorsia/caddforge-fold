@@ -1,0 +1,9 @@
+# RoseTTAFold3 (rc-foundry 1.0.0, `rf3` extra) engine environment.
+# Python 3.12. Foundry validates torch 2.11.0 with CUDA 12.8 and installs the
+# cuEquivariance cu12 operators with the `rf3` extra, so torch comes from the
+# PyTorch cu128 index (the PyPI default 2.11.0 wheels are CUDA 13 builds).
+# CUDA 12.8 runs on the NVIDIA 580 driver and supports sm_75-sm_120.
+# atomworks is pinned to Foundry's CI-validated release.
+rc-foundry[rf3]==1.0.0
+torch==2.11.0+cu128
+atomworks[ml]==3.0.4

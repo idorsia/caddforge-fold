@@ -1,0 +1,7 @@
+# Boltz-2 (boltz-community 2.15.2) engine environment.
+# Python 3.12. PyPI torch 2.11.0 Linux wheels are CUDA 13.0 builds, matching the
+# NVIDIA 580 / CUDA 13.0 driver and the cuEquivariance cu13 operators of the
+# `cuda` extra (triangle kernels; disable per run with `use_kernels: false`).
+# CUDA 13 supports sm_75 and newer; older GPUs cannot run this pack.
+boltz-community[cuda]==2.15.2
+torch==2.11.0

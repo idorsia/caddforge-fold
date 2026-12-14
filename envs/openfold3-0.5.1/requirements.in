@@ -1,0 +1,5 @@
+# OpenFold3 0.5.1 engine environment (OpenBind-0 parameters).
+# Python 3.12; PyPI default torch 2.8.0 wheels are CUDA 12.8 builds (sm_75-sm_120),
+# matching the cuequivariance cu12 operator wheels required by the extra.
+openfold3[cuequivariance]==0.5.1
+torch==2.8.0

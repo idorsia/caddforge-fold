@@ -1,0 +1,8 @@
+{
+  "modules": [
+    "cadd_fold"
+  ],
+  "tests": [
+    "tests"
+  ]
+}
