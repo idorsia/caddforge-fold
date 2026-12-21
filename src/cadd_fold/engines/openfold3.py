@@ -23,6 +23,7 @@ import yaml
 from caddforge.core.env_cache import PackedEnvironment
 from pydantic import Field, field_validator
 
+from ..templates import PreparedTemplate
 from .base import (
     BaseEngine,
     ComplexRequest,
@@ -163,6 +164,16 @@ class OpenFold3Engine(BaseEngine):
                 "create_logs": True,
             }
         return _deep_merge(runner, self.settings.runner_overrides)
+
+    def template_stage_name(self, template: PreparedTemplate) -> str:
+        """Underscore-free stem: OpenFold3 template entry ids are ``<stem>_<chain>``.
+
+        OpenFold3's template parser splits every entry id on ``_`` into exactly two
+        parts, so a staged stem must not contain underscores (the normalized names
+        ``template_<key>_<variant>.cif`` would). The normalized file's parent
+        directory carries the collision-free template/chain content key.
+        """
+        return f"{template.files[self.capabilities().template_variant].parent.name}.cif"
 
     def write_inputs(self, requests: list[ComplexRequest], directory: Path) -> Path:
         """Write query JSON, runner.yml and engine-named MSA files.

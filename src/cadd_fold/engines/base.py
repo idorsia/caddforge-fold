@@ -338,6 +338,22 @@ class BaseEngine:
         if description not in self.unsupported_inputs:
             self.unsupported_inputs.append(description)
 
+    def template_stage_name(self, template: PreparedTemplate) -> str:
+        """File name of the staged template in the engine's flat template directory.
+
+        The default keeps the normalized file's name. Engines that derive template
+        identities from the file stem override this when the engine's stem contract
+        differs (OpenFold3, for example, parses each template entry id as exactly
+        ``<stem>_<chain>``, so its stems must not contain underscores).
+
+        Args:
+            template: Prepared template.
+
+        Returns:
+            str: File name for the staged copy.
+        """
+        return template.files[self.capabilities().template_variant].name
+
     def stage_template(self, template: PreparedTemplate, root: Path) -> Path:
         """Copy the engine's normalized template variant into its input tree.
 
@@ -357,7 +373,7 @@ class BaseEngine:
         """
         variant = self.capabilities().template_variant
         source = template.files[variant]
-        destination = root / source.name
+        destination = root / self.template_stage_name(template)
         expected = template.file_sha256[variant]
         if not destination.is_file():
             root.mkdir(parents=True, exist_ok=True)

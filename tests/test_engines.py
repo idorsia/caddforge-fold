@@ -275,3 +275,43 @@ def test_boltz_records_when_missing_msa_disables_pairing(tmp_path, predict_input
     assert document["sequences"][0]["protein"]["msa"].endswith("unpaired.a3m")
     assert document["sequences"][1]["protein"]["msa"] == "empty"
     assert "available alignments are used unpaired" in engine.unsupported_inputs[0]
+
+
+def test_openfold3_stages_underscore_free_template_stems(tmp_path, predict_inputs):
+    """OpenFold3 parses every template entry id as exactly ``<stem>_<chain>``.
+
+    Staged stems therefore must not contain underscores; the normalized names
+    ``template_<key>_<variant>.cif`` would break the engine's parser.
+    """
+    from dataclasses import replace
+
+    from conftest import write_template
+    from test_engine_conformance import _monomer_requests
+
+    from cadd_fold.engines import OpenFold3Engine, OpenFold3Settings
+    from cadd_fold.templates import TEMPLATE_VARIANTS, TemplateSpec, prepare_templates
+
+    spec = TemplateSpec(path=write_template(tmp_path / "xtal.cif", missing=(7,), mutations={3: "W"}))
+    templates = tuple(prepare_templates([spec], SEQUENCE, "A", tmp_path / "prepared", variants=TEMPLATE_VARIANTS))
+    requests = [
+        replace(request, chains=tuple(replace(chain, templates=templates) for chain in request.chains))
+        for request in _monomer_requests(predict_inputs)
+    ]
+    engine = OpenFold3Engine(OpenFold3Settings(enabled=False), {}, {})
+    query_json = engine.write_inputs(requests, tmp_path / "openfold3")
+    assert engine.staged_templates
+    for record in engine.staged_templates:
+        assert "_" not in record["staged"].rsplit(".", 1)[0]
+    document = json.loads(query_json.read_text())
+    templated = 0
+    for query in document["queries"].values():
+        for chain in query["chains"]:
+            if "template_cif_paths" not in chain:
+                continue
+            templated += 1
+            paths = chain["template_cif_paths"]
+            chain_ids = chain["template_cif_chain_ids"]
+            assert paths and len(paths) == len(chain_ids)
+            for path, chain_id in zip(paths, chain_ids):
+                assert len(f"{Path(path).stem}_{chain_id}".split("_")) == 2
+    assert templated
