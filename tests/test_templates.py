@@ -169,7 +169,10 @@ def test_template_skipped_by_openfold3_is_reported(predict_config, engine_entry,
     workflow = PredictWorkflow(config)
     job = workflow.prepare_job()
     templates = workflow._prepare_templates(job.metadata["reviewed_inputs"], predict_inputs["root"] / "probe")
+    # OpenFold3 stages templates under their collision-free content key (an
+    # underscore-free stem); the fake preprocessor rejects by that staged stem.
     stem = templates[0][0].files["aligned"].stem
+    stem = stem.removeprefix("template_").removesuffix("_aligned")
     monkeypatch.setenv("FAKE_OF3_REJECT_TEMPLATE", stem)
     result = workflow.run(job)
     provenance = json.loads(Path(result.paths["provenance"]).read_text())

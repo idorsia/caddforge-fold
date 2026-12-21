@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +24,7 @@ import yaml
 from caddforge.core.env_cache import PackedEnvironment
 from pydantic import Field, field_validator
 
+from ..templates import PreparedTemplate
 from .base import (
     BaseEngine,
     ComplexRequest,
@@ -163,6 +165,16 @@ class OpenFold3Engine(BaseEngine):
                 "create_logs": True,
             }
         return _deep_merge(runner, self.settings.runner_overrides)
+
+    def template_stage_name(self, template: PreparedTemplate) -> str:
+        """Underscore-free stem: OpenFold3 template entry ids are ``<stem>_<chain>``.
+
+        OpenFold3's template parser splits every entry id on ``_`` into exactly two
+        parts, so a staged stem must not contain underscores (the normalized names
+        ``template_<key>_<variant>.cif`` would). The normalized file's parent
+        directory carries the collision-free template/chain content key.
+        """
+        return f"{template.files[self.capabilities().template_variant].parent.name}.cif"
 
     def write_inputs(self, requests: list[ComplexRequest], directory: Path) -> Path:
         """Write query JSON, runner.yml and engine-named MSA files.
@@ -311,21 +323,58 @@ class OpenFold3Engine(BaseEngine):
         }
 
     def template_usage(self) -> dict[str, Any]:
-        """Which staged templates OpenFold3's template preprocessor selected (from its logs).
+        """Which staged templates OpenFold3's template preprocessor selected.
 
-        CIF-direct preprocessing skips unusable templates with a log message only, so
-        the logs are the evidence that a template conditioned the prediction.
+        The preprocessor stores one npz per query sequence whose keys are the
+        selected entry ids (``<stem>_<chain>``); they are the durable evidence that
+        a template conditioned the prediction. The worker logs corroborate and
+        explain rejections but may be empty, so they are only fallback evidence.
         """
         if self.template_directory is None:
             return {"status": "no_templates"}
-        logs = self.template_directory.parent.parent / TEMPLATE_PREPROCESSING_DIRECTORY / "template_logs"
-        if not logs.is_dir():
-            return {"status": "unverified", "reason": f"no template preprocessing logs in {logs}"}
-        text = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(logs.glob("*.log")))
+        preprocessing = self.template_directory.parent.parent / TEMPLATE_PREPROCESSING_DIRECTORY
         staged = sorted({record["staged"].rsplit(".", 1)[0] for record in self.staged_templates})
-        selected = [stem for stem in staged if f"from {stem} " in text]
-        failed = [line.strip() for line in text.splitlines()
-                  if "Failed to process CIF file" in line or "does not pass" in line or "is missing" in line]
-        return {"status": "verified" if set(selected) == set(staged) else "incomplete",
+        logs = preprocessing / "template_logs"
+        text = ""
+        if logs.is_dir():
+            text = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(logs.glob("*.log")))
+        messages = [line.strip() for line in text.splitlines()
+                    if "Failed to process CIF file" in line or "does not pass" in line or "is missing" in line]
+        entry_ids = _template_cache_entry_ids(preprocessing / "template_cache")
+        if entry_ids is not None:
+            selected = [stem for stem in staged if any(entry.startswith(f"{stem}_") for entry in entry_ids)]
+            evidence = "template_cache"
+        elif text:
+            selected = [stem for stem in staged if f"from {stem} " in text]
+            evidence = "logs"
+        else:
+            return {"status": "unverified", "reason": f"no template cache or logs in {preprocessing}"}
+        return {"status": "verified" if len(selected) == len(staged) else "incomplete",
                 "selected": selected, "not_selected": sorted(set(staged) - set(selected)),
-                "messages": failed[:20]}
+                "evidence": evidence, "messages": messages[:20]}
+
+
+def _template_cache_entry_ids(cache_directory: Path) -> list[str] | None:
+    """Selected template entry ids (``<stem>_<chain>``) from the preprocessor's npz cache.
+
+    An npz is a zip archive whose members are ``<entry id>.npy`` arrays, so the keys
+    are read without loading (and unpickling) any array.
+
+    Args:
+        cache_directory: The preprocessor's ``template_cache`` directory.
+
+    Returns:
+        list[str] | None: Sorted entry ids, or None when no readable cache exists.
+    """
+    if not cache_directory.is_dir():
+        return None
+    entry_ids: set[str] = set()
+    found = False
+    for cache in sorted(cache_directory.glob("*.npz")):
+        try:
+            with zipfile.ZipFile(cache) as archive:
+                entry_ids.update(name[: -len(".npy")] for name in archive.namelist() if name.endswith(".npy"))
+            found = True
+        except (OSError, zipfile.BadZipFile, ValueError):
+            continue
+    return sorted(entry_ids) if found else None
