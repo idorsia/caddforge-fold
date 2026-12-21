@@ -315,3 +315,28 @@ def test_openfold3_stages_underscore_free_template_stems(tmp_path, predict_input
             for path, chain_id in zip(paths, chain_ids):
                 assert len(f"{Path(path).stem}_{chain_id}".split("_")) == 2
     assert templated
+
+
+def test_openfold3_template_usage_reads_preprocessor_cache(tmp_path):
+    """Selection evidence comes from the preprocessor's npz cache, not only its logs."""
+    import numpy as np
+
+    from cadd_fold.engines import OpenFold3Engine, OpenFold3Settings
+
+    engine = OpenFold3Engine(OpenFold3Settings(enabled=False), {}, {})
+    engine.template_directory = tmp_path / "out" / "engine" / "openfold3" / "inputs" / "templates"
+    engine.template_directory.mkdir(parents=True)
+    engine.staged_templates.append({"variant": "aligned", "staged": "abc123def4567890.cif"})
+    engine.staged_templates.append({"variant": "aligned", "staged": "fedcba0987654321.cif"})
+    cache = tmp_path / "out" / "engine" / "openfold3" / "template_preprocessing" / "template_cache"
+    cache.mkdir(parents=True)
+    np.savez(cache / "seq-one.npz", abc123def4567890_A=np.zeros(1))
+    usage = engine.template_usage()
+    assert usage["status"] == "incomplete" and usage["not_selected"] == ["fedcba0987654321"]
+    np.savez(cache / "seq-two.npz", fedcba0987654321_A=np.zeros(1))
+    (cache / "broken.npz").write_bytes(b"not a zip archive")
+    usage = engine.template_usage()
+    assert usage["status"] == "verified" and usage["evidence"] == "template_cache"
+    engine.template_directory = tmp_path / "empty" / "inputs" / "templates"
+    engine.template_directory.mkdir(parents=True)
+    assert engine.template_usage()["status"] == "unverified"
